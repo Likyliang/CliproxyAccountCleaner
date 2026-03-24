@@ -1,0 +1,16 @@
+.venv/
+.spec-workflow/
+.serena/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+config.json
+*history.jsonl
+*accounts.json
+!*.example.json
+_run_err.log
+_run_out.log
+*.log
+*.pid
