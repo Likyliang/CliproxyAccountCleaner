@@ -177,6 +177,7 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `auto_action_quota`
 - `auto_keep_active_count`
 - `auto_allow_scan_closed`
+- `auto_recover_quota_reset`
 - `standby_output`
 - `web_login_username`
 - `web_login_password`
@@ -219,6 +220,7 @@ CLI 版适合服务器或 SSH 环境，支持：
   "auto_action_quota": "关闭",
   "auto_keep_active_count": 0,
   "auto_allow_scan_closed": false,
+  "auto_recover_quota_reset": false,
   "standby_output": "standby_accounts.json",
   "web_login_username": "",
   "web_login_password": ""
@@ -244,11 +246,13 @@ GUI、CLI、Web 共用以下行为：
 - `auto_action_quota`：额度耗尽账号自动处理方式，支持 `关闭` / `删除` / `仅标记`
 - `auto_keep_active_count`：活跃账号目标数，`<= 0` 视为不限制
 - `auto_allow_scan_closed`：备用池不足时，是否允许从已关闭账号补位
+- `auto_recover_quota_reset`：当额度耗尽账号记录了 `reset_at`，并且自动巡检处于等待阶段时，是否在重置时间到点后自动尝试恢复
 
 补充说明：
 
 - 在多面板 Web 模式下，上述自动巡检参数默认对每个面板分别生效
 - 如果某个面板项里单独填了这些自动巡检字段，则该面板优先使用自己的值
+- 自动恢复不会高频轮询整池账号，而是只盯住已知的 `reset_at` 时间点，在到点后约 1 分钟尝试恢复；失败账号会退避一段时间后再试
 
 巡检核心流程：
 
@@ -256,6 +260,7 @@ GUI、CLI、Web 共用以下行为：
 2. 按策略处理 401 / 额度异常账号
 3. 活跃账号超出目标时回收
 4. 活跃账号不足时优先从备用池补齐，再按配置决定是否扫描已关闭账号
+5. 等待下一轮巡检期间，如果开启了 `auto_recover_quota_reset`，系统会在额度重置时间到点后自动尝试恢复对应已关闭账号
 
 ## Docker 部署
 

@@ -65,6 +65,190 @@ def _panel_slug(value):
     return "".join(out).strip("-")
 
 
+DELETE_HISTORY_FILENAME = "delete_history.json"
+DELETE_HISTORY_SCHEMA_VERSION = 1
+DELETE_HISTORY_MAX_EVENTS = 2000
+DELETE_HISTORY_LOCK = threading.RLock()
+DELETE_SOURCE_LABELS = {
+    "manual_delete": "手动删除",
+    "auto_401_delete": "自动401删除",
+    "auto_quota_delete": "自动额度删除",
+}
+AUTO_QUOTA_RESET_GRACE_SECONDS = 60
+AUTO_QUOTA_RESET_RETRY_SECONDS = 600
+AUTO_WAIT_STEP_SECONDS = 10
+
+
+def _now_ts():
+    return int(time.time())
+
+
+def _delete_history_path(config_path):
+    shared_dir = "/data"
+    if os.path.isdir(shared_dir) and os.access(shared_dir, os.W_OK):
+        return os.path.join(shared_dir, DELETE_HISTORY_FILENAME)
+    base_dir = os.path.dirname(os.path.abspath(str(config_path))) if config_path else os.getcwd()
+    return os.path.join(base_dir, "data", DELETE_HISTORY_FILENAME)
+
+
+def _empty_delete_history():
+    return {
+        "version": DELETE_HISTORY_SCHEMA_VERSION,
+        "tracking_started_at": _now_ts(),
+        "events": [],
+    }
+
+
+def _normalize_delete_event(item):
+    if not isinstance(item, dict):
+        return None
+    count = _i(item.get("count"), 0, 0, 10 ** 9)
+    if count <= 0:
+        return None
+    source = str(item.get("source") or "").strip() or "manual_delete"
+    ts = _i(item.get("ts"), 0, 0, 10 ** 10) or _now_ts()
+    return {
+        "ts": ts,
+        "panel_id": str(item.get("panel_id") or "").strip(),
+        "panel_name": str(item.get("panel_name") or "").strip(),
+        "source": source,
+        "count": count,
+    }
+
+
+def _read_delete_history_unlocked(path):
+    payload = _empty_delete_history()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            payload["version"] = _i(raw.get("version"), DELETE_HISTORY_SCHEMA_VERSION, 1, 999)
+            payload["tracking_started_at"] = _i(raw.get("tracking_started_at"), payload["tracking_started_at"], 0, 10 ** 10)
+            events = []
+            for item in raw.get("events") or []:
+                normalized = _normalize_delete_event(item)
+                if normalized:
+                    events.append(normalized)
+            payload["events"] = events[-DELETE_HISTORY_MAX_EVENTS:]
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+    return payload
+
+
+def _write_delete_history_unlocked(path, payload):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+
+
+def _ensure_delete_history_file(path):
+    with DELETE_HISTORY_LOCK:
+        payload = _read_delete_history_unlocked(path)
+        if not os.path.exists(path):
+            _write_delete_history_unlocked(path, payload)
+        return payload
+
+
+def _append_delete_history_event(path, event):
+    normalized = _normalize_delete_event(event)
+    if not normalized or not path:
+        return
+    try:
+        with DELETE_HISTORY_LOCK:
+            payload = _read_delete_history_unlocked(path)
+            events = list(payload.get("events") or [])
+            events.append(normalized)
+            payload["events"] = events[-DELETE_HISTORY_MAX_EVENTS:]
+            _write_delete_history_unlocked(path, payload)
+    except Exception as e:
+        print(f"[cliproxy-web] 删除历史写入失败: {e}", flush=True)
+
+
+def _empty_delete_bucket(panel_id="", panel_name=""):
+    return {
+        "panel_id": str(panel_id or ""),
+        "panel_name": str(panel_name or ""),
+        "last_24h": 0,
+        "last_7d": 0,
+        "total": 0,
+        "by_source": {key: 0 for key in DELETE_SOURCE_LABELS},
+        "last_event": None,
+    }
+
+
+def _public_delete_event(item):
+    normalized = _normalize_delete_event(item)
+    if not normalized:
+        return None
+    return {
+        **normalized,
+        "source_label": DELETE_SOURCE_LABELS.get(normalized["source"], normalized["source"]),
+    }
+
+
+def _merge_delete_bucket(bucket, event, now_ts):
+    count = int(event.get("count") or 0)
+    if count <= 0:
+        return
+    ts = int(event.get("ts") or 0)
+    bucket["total"] += count
+    if ts >= now_ts - 86400:
+        bucket["last_24h"] += count
+    if ts >= now_ts - 7 * 86400:
+        bucket["last_7d"] += count
+    source = str(event.get("source") or "").strip()
+    by_source = bucket.get("by_source")
+    if not isinstance(by_source, dict):
+        by_source = {key: 0 for key in DELETE_SOURCE_LABELS}
+        bucket["by_source"] = by_source
+    if source not in by_source:
+        by_source[source] = 0
+    by_source[source] += count
+    last_event = bucket.get("last_event")
+    if not last_event or ts >= int(last_event.get("ts") or 0):
+        bucket["last_event"] = _public_delete_event(event)
+
+
+def _collect_delete_stats(path, panel_defs=None):
+    panel_defs = panel_defs or {}
+    with DELETE_HISTORY_LOCK:
+        payload = _read_delete_history_unlocked(path)
+    now_ts = _now_ts()
+    global_bucket = _empty_delete_bucket()
+    panels = {}
+    for pid, panel in panel_defs.items():
+        panel_id = str(pid or "").strip()
+        panel_name = str((panel or {}).get("name") or panel_id).strip()
+        if panel_id:
+            panels[panel_id] = _empty_delete_bucket(panel_id, panel_name)
+    public_events = []
+    for event in payload.get("events") or []:
+        public_event = _public_delete_event(event)
+        if not public_event:
+            continue
+        _merge_delete_bucket(global_bucket, public_event, now_ts)
+        panel_id = str(public_event.get("panel_id") or "").strip()
+        if panel_id:
+            bucket = panels.setdefault(panel_id, _empty_delete_bucket(panel_id, public_event.get("panel_name") or panel_id))
+            if not bucket.get("panel_name") and public_event.get("panel_name"):
+                bucket["panel_name"] = public_event["panel_name"]
+            _merge_delete_bucket(bucket, public_event, now_ts)
+        public_events.append(public_event)
+    public_events.sort(key=lambda item: (int(item.get("ts") or 0), str(item.get("panel_id") or "")), reverse=True)
+    return {
+        "tracking_started_at": int(payload.get("tracking_started_at") or 0),
+        "global": global_bucket,
+        "panels": panels,
+        "recent_events": public_events[:5],
+    }
+
+
 class PanelState:
     def __init__(self, ns, conf, config_path):
         self.ns = ns
@@ -78,6 +262,9 @@ class PanelState:
         self.auto_status = "未启动"
         self.auto_last = {}
         self.action_progress = self._empty_progress()
+        self.delete_history_path = _delete_history_path(config_path)
+        self._quota_recovery_retry_after = {}
+        _ensure_delete_history_file(self.delete_history_path)
         self._load_standby()
 
     @staticmethod
@@ -113,6 +300,88 @@ class PanelState:
             inv401 = len([x for x in self.rows if self._bucket(x) == "invalid_401"])
             invq = len([x for x in self.rows if self._bucket(x) == "invalid_quota"])
         return f"total={total} active={active} closed={closed} standby={standby_c} invalid401={inv401} invalid_quota={invq}"
+
+    def _panel_meta(self):
+        panel_id = str(self.conf.get("id") or "").strip()
+        panel_name = str(self.conf.get("name") or self.conf.get("panel_name") or panel_id or "默认面板").strip()
+        return panel_id, panel_name or "默认面板"
+
+    def _record_delete_event(self, source, count):
+        count = int(count or 0)
+        if count <= 0:
+            return
+        panel_id, panel_name = self._panel_meta()
+        _append_delete_history_event(self.delete_history_path, {
+            "ts": _now_ts(),
+            "panel_id": panel_id,
+            "panel_name": panel_name,
+            "source": str(source or "").strip() or "manual_delete",
+            "count": count,
+        })
+
+    def _auto_quota_reset_enabled(self, rt=None):
+        if rt is None:
+            rt = self._runtime(False)
+        return bool(rt.get("auto_recover_quota_reset"))
+
+    def _cleanup_quota_recovery_retry_locked(self):
+        valid = set()
+        for row in self.rows:
+            name = str(row.get("name") or "").strip()
+            if not name or row.get("standby") or not row.get("disabled") or not row.get("invalid_quota"):
+                continue
+            try:
+                reset_ts = float(row.get("reset_at") or 0)
+            except Exception:
+                reset_ts = 0
+            if reset_ts > 0:
+                valid.add(name)
+        for name in list(self._quota_recovery_retry_after):
+            if name not in valid:
+                self._quota_recovery_retry_after.pop(name, None)
+
+    def _set_quota_recovery_retry_locked(self, names, retry_at):
+        ts = float(retry_at or 0)
+        if ts <= 0:
+            return
+        for name in _names(names):
+            self._quota_recovery_retry_after[name] = ts
+
+    def _clear_quota_recovery_retry_locked(self, names):
+        for name in _names(names):
+            self._quota_recovery_retry_after.pop(name, None)
+
+    def _quota_reset_recovery_plan_locked(self, now_ts=None):
+        now_ts = float(now_ts or time.time())
+        self._cleanup_quota_recovery_retry_locked()
+        due = []
+        next_ts = 0.0
+        for row in self.rows:
+            name = str(row.get("name") or "").strip()
+            if not name or row.get("standby") or not row.get("disabled") or not row.get("invalid_quota"):
+                continue
+            try:
+                reset_ts = float(row.get("reset_at") or 0)
+            except Exception:
+                reset_ts = 0
+            if reset_ts <= 0:
+                continue
+            ready_at = max(reset_ts + AUTO_QUOTA_RESET_GRACE_SECONDS,
+                           float(self._quota_recovery_retry_after.get(name) or 0))
+            if ready_at <= now_ts:
+                due.append(name)
+            elif not next_ts or ready_at < next_ts:
+                next_ts = ready_at
+        return {"due_names": sorted(set(due)), "next_ts": next_ts}
+
+    def quota_reset_recovery_plan(self, now_ts=None):
+        rt = self._runtime(False)
+        if not self._auto_quota_reset_enabled(rt):
+            return {"enabled": False, "due_names": [], "next_ts": 0.0}
+        with self.lock:
+            plan = self._quota_reset_recovery_plan_locked(now_ts)
+        plan["enabled"] = True
+        return plan
 
     # ── progress tracking ────────────────────────────────────────
 
@@ -382,6 +651,9 @@ class PanelState:
         auto_fill = c.get("auto_allow_scan_closed")
         if auto_fill is None:
             auto_fill = c.get("auto_allow_closed_scan", False)
+        auto_recover_quota_reset = c.get("auto_recover_quota_reset")
+        if auto_recover_quota_reset is None:
+            auto_recover_quota_reset = c.get("auto_recover_quota_resets", False)
         if need:
             if not base.lower().startswith(("http://", "https://")):
                 raise RuntimeError("base_url 必须是 http:// 或 https://")
@@ -407,6 +679,7 @@ class PanelState:
             "auto_quota": "delete" if auto_quota_raw in ("delete", "del", "remove", "删除") else ("mark" if auto_quota_raw in ("mark", "only_mark", "仅标记") else "close"),
             "auto_fill": _b(auto_fill),
             "auto_target": _i(c.get("auto_keep_active_count"), 0, 0, 99999),
+            "auto_recover_quota_reset": _b(auto_recover_quota_reset),
         }
 
     def _save(self):
@@ -446,10 +719,15 @@ class PanelState:
                     self.conf["auto_action_quota"] = "关闭"
             if "auto_allow_closed_scan" in self.conf:
                 self.conf["auto_allow_scan_closed"] = bool(self.conf.get("auto_allow_closed_scan"))
+            if "auto_recover_quota_resets" in self.conf and "auto_recover_quota_reset" not in self.conf:
+                self.conf["auto_recover_quota_reset"] = bool(self.conf.get("auto_recover_quota_resets"))
+            if "auto_recover_quota_reset" in self.conf:
+                self.conf["auto_recover_quota_reset"] = bool(self.conf.get("auto_recover_quota_reset"))
             self.conf.pop("auto_check_interval_minutes", None)
             self.conf.pop("auto_401_action", None)
             self.conf.pop("auto_quota_action", None)
             self.conf.pop("auto_allow_closed_scan", None)
+            self.conf.pop("auto_recover_quota_resets", None)
         self._save()
 
     # ── standby management ───────────────────────────────────────
@@ -601,7 +879,8 @@ class PanelState:
                    "weekly_quota_threshold": cfg["weekly"], "primary_quota_threshold": cfg["primary"],
                    "chatgpt_account_id": cfg["chat_id"], "auto_check_interval_minutes": cfg["auto_intv"],
                    "auto_401_action": cfg["auto_401"], "auto_quota_action": cfg["auto_quota"],
-                   "auto_allow_closed_scan": cfg["auto_fill"], "auto_keep_active_count": cfg["auto_target"]}
+                   "auto_allow_closed_scan": cfg["auto_fill"], "auto_keep_active_count": cfg["auto_target"],
+                   "auto_recover_quota_reset": cfg["auto_recover_quota_reset"]}
             return {"rows": rows, "summary": sm,
                     "auto": {"running": self.auto_running, "status": self.auto_status, "last_summary": dict(self.auto_last or {})},
                     "config": pub}
@@ -639,6 +918,8 @@ class PanelState:
                                 "individual_used_percent": o.get("individual_used_percent"), "reset_at": o.get("reset_at"),
                                 "quota_source": o.get("quota_source"), "check_error": o.get("check_error") or "", "raw": raw})
                 self.rows = sorted(out, key=lambda x: (x.get("name") or "").lower())
+                self._cleanup_quota_recovery_retry_locked()
+                self._cleanup_quota_recovery_retry_locked()
             self._progress_tick("列表加载", True)
             self._progress_finish(f"刷新完成: 加载 {len(files)} 条")
             return {"loaded": len(files)}
@@ -807,6 +1088,7 @@ class PanelState:
                 a["quota_source"] = r.get("quota_source")
                 if r.get("error"):
                     a["check_error"] = r.get("error")
+            self._cleanup_quota_recovery_retry_locked()
 
     def check401(self, names=None):
         if not self.rows:
@@ -920,6 +1202,7 @@ class PanelState:
             for a in self.rows:
                 if a.get("name") in ok:
                     a["disabled"] = True
+            self._cleanup_quota_recovery_retry_locked()
         ok_names = sorted(x for x in ok if x)
         if track_progress:
             self._progress_finish(f"关闭完成: 成功={len(ok)} 失败={len(n) - len(ok)}")
@@ -939,12 +1222,15 @@ class PanelState:
             for a in self.rows:
                 if a.get("name") in ok:
                     a["disabled"] = False
+                    a["invalid_quota"] = False
             if drop_standby and ok:
                 for name in ok:
                     self.standby.discard(name)
                 for a in self.rows:
                     if a.get("name") in ok:
                         a["standby"] = False
+            self._clear_quota_recovery_retry_locked(ok)
+            self._cleanup_quota_recovery_retry_locked()
         if drop_standby and ok:
             self._save_standby()
         ok_names = sorted(x for x in ok if x)
@@ -962,6 +1248,7 @@ class PanelState:
                     add += 1
             for a in self.rows:
                 a["standby"] = a.get("name") in self.standby
+            self._cleanup_quota_recovery_retry_locked()
         self._save_standby()
         self._log(f"加入备用池: selected={len(n)} added={add} names={self._names_preview(n)}")
         return {"selected": len(n), "added": add}
@@ -977,6 +1264,7 @@ class PanelState:
                     rm += 1
             for a in self.rows:
                 a["standby"] = a.get("name") in self.standby
+            self._cleanup_quota_recovery_retry_locked()
         self._save_standby()
         return {"selected": len(n), "removed": rm}
 
@@ -1025,6 +1313,7 @@ class PanelState:
                         row["standby"] = False; self.standby.discard(name); row["disabled"] = False
                     else:
                         row["disabled"] = True
+                self._cleanup_quota_recovery_retry_locked()
             self._save_standby()
             skipped = max(0, len(scan.get("recoverable_all") or []) - len(recoverable_names))
             self._progress_set_extra(**self._live_counts())
@@ -1076,6 +1365,8 @@ class PanelState:
                 if closed_ok:
                     self.add_standby(sorted(closed_ok))
                     standby_moved = len(closed_ok)
+            with self.lock:
+                self._cleanup_quota_recovery_retry_locked()
 
             self._progress_set_extra(**self._live_counts())
             self._progress_finish(f"恢复已关闭完成: 开启={len(enabled_set)} 转备用={standby_moved}")
@@ -1086,6 +1377,54 @@ class PanelState:
         except Exception as e:
             self._progress_finish(f"恢复已关闭失败: {e}")
             raise
+
+    def auto_recover_quota_reset_accounts(self, names=None, now_ts=None):
+        rt = self._runtime(False)
+        if not self._auto_quota_reset_enabled(rt):
+            return {"enabled": False, "due": 0, "candidates": 0, "scanned": 0, "recoverable": 0, "enabled_count": 0, "to_standby": 0, "skipped_by_target": 0, "retry_deferred": 0, "error_count": 0}
+        due_names = _names(names)
+        if not due_names:
+            due_names = list(self.quota_reset_recovery_plan(now_ts).get("due_names") or [])
+        if not due_names:
+            return {"enabled": True, "due": 0, "candidates": 0, "scanned": 0, "recoverable": 0, "enabled_count": 0, "to_standby": 0, "skipped_by_target": 0, "retry_deferred": 0, "error_count": 0}
+
+        try:
+            result = self.recover_closed_accounts(due_names)
+        except Exception:
+            with self.lock:
+                self._set_quota_recovery_retry_locked(due_names, _now_ts() + AUTO_QUOTA_RESET_RETRY_SECONDS)
+            raise
+
+        due_set = set(due_names)
+        retry_names = []
+        with self.lock:
+            for row in self.rows:
+                name = str(row.get("name") or "").strip()
+                if name in due_set and row.get("disabled") and row.get("invalid_quota") and not row.get("standby"):
+                    retry_names.append(name)
+            self._clear_quota_recovery_retry_locked(due_set - set(retry_names))
+            self._set_quota_recovery_retry_locked(retry_names, _now_ts() + AUTO_QUOTA_RESET_RETRY_SECONDS)
+            self._cleanup_quota_recovery_retry_locked()
+
+        summary = {
+            "enabled": True,
+            "due": len(due_names),
+            "candidates": int(result.get("candidates") or 0),
+            "scanned": int(result.get("scanned") or 0),
+            "recoverable": int(result.get("recoverable") or 0),
+            "enabled_count": int(result.get("enabled") or 0),
+            "to_standby": int(result.get("to_standby") or 0),
+            "skipped_by_target": int(result.get("skipped_by_target") or 0),
+            "retry_deferred": len(retry_names),
+            "error_count": int(result.get("error_count") or 0),
+        }
+        self._log(
+            "自动恢复额度耗尽账号: "
+            f"due={summary['due']} candidates={summary['candidates']} scanned={summary['scanned']} "
+            f"enabled={summary['enabled_count']} to_standby={summary['to_standby']} "
+            f"retry_deferred={summary['retry_deferred']} skipped_by_target={summary['skipped_by_target']}"
+        )
+        return summary
 
     def delete(self, names):
         n = _names(names)
@@ -1100,7 +1439,10 @@ class PanelState:
                 self._refresh_standby_from_rows_locked()
                 self.rows = [x for x in self.rows if x.get("name") not in ok]
                 self.standby = {x for x in self.standby if x not in ok}
+                self._clear_quota_recovery_retry_locked(ok)
+                self._cleanup_quota_recovery_retry_locked()
             self._save_standby()
+            self._record_delete_event("manual_delete", len(ok))
             self._progress_finish(f"删除完成: 成功={len(ok)} 失败={len(n) - len(ok)}")
             self._log(f"删除账号: selected={len(n)} success={len(ok)} failed={len(n) - len(ok)}")
             return {"selected": len(n), "success": len(ok), "failed": len(n) - len(ok)}
@@ -1138,13 +1480,13 @@ class PanelState:
             h401 = hq = 0
             if rt["auto_401"] == "delete" and bad401:
                 self._progress_update_message(f"正在删除 {len(bad401)} 个401账号...")
-                h401 = self._delete_silent(bad401, rt)
+                h401 = self._delete_silent(bad401, rt, source="auto_401_delete")
             if rt["auto_quota"] == "close" and badq:
                 self._progress_update_message(f"正在关闭 {len(badq)} 个额度耗尽账号...")
                 hq = self._close_silent(badq, rt)
             elif rt["auto_quota"] == "delete" and badq:
                 self._progress_update_message(f"正在删除 {len(badq)} 个额度耗尽账号...")
-                hq = self._delete_silent(badq, rt)
+                hq = self._delete_silent(badq, rt, source="auto_quota_delete")
             self._progress_set_extra(handled_401=h401, handled_quota=hq, **self._live_counts())
 
             # Phase 3: 活跃目标溢出处理
@@ -1304,7 +1646,7 @@ class PanelState:
         self.ns["write_json_file"](self._out_path(self.conf.get("quota_output") or self.ns["DEFAULT_QUOTA_OUTPUT"]), badq)
         return {"checked": len(c), "invalid_401": len(bad401), "invalid_quota": len(badq)}
 
-    def _delete_silent(self, names, rt):
+    def _delete_silent(self, names, rt, source="auto_401_delete"):
         """Delete without creating a new progress bar (used inside auto patrol)."""
         n = _names(names)
         if not n:
@@ -1315,7 +1657,10 @@ class PanelState:
             self._refresh_standby_from_rows_locked()
             self.rows = [x for x in self.rows if x.get("name") not in ok]
             self.standby = {x for x in self.standby if x not in ok}
+            self._clear_quota_recovery_retry_locked(ok)
+            self._cleanup_quota_recovery_retry_locked()
         self._save_standby()
+        self._record_delete_event(source, len(ok))
         return len(ok)
 
     def _close_silent(self, names, rt):
@@ -1330,6 +1675,7 @@ class PanelState:
             for a in self.rows:
                 if a.get("name") in ok:
                     a["disabled"] = True
+            self._cleanup_quota_recovery_retry_locked()
         return len(ok)
 
     def auto_start(self):
@@ -1407,6 +1753,8 @@ class WebState:
         self.auto_stop = threading.Event()
         self.auto_status = "未启动"
         self.auto_last = {}
+        self.delete_history_path = _delete_history_path(config_path)
+        _ensure_delete_history_file(self.delete_history_path)
         with self.lock:
             self._normalize_conf_locked()
             self._sync_children_locked()
@@ -1428,6 +1776,10 @@ class WebState:
             cleaned["auto_interval_minutes"] = _i(cleaned.get("auto_check_interval_minutes"), 30, 1, 1440)
         if "auto_allow_closed_scan" in cleaned:
             cleaned["auto_allow_scan_closed"] = bool(cleaned.get("auto_allow_closed_scan"))
+        if "auto_recover_quota_resets" in cleaned and "auto_recover_quota_reset" not in cleaned:
+            cleaned["auto_recover_quota_reset"] = bool(cleaned.get("auto_recover_quota_resets"))
+        if "auto_recover_quota_reset" in cleaned:
+            cleaned["auto_recover_quota_reset"] = bool(cleaned.get("auto_recover_quota_reset"))
         if "auto_401_action" in cleaned:
             a401 = str(cleaned.get("auto_401_action") or "").strip().lower()
             cleaned["auto_action_401"] = "仅标记" if a401 in ("mark", "only_mark", "仅标记") else "删除"
@@ -1447,6 +1799,7 @@ class WebState:
         cleaned.pop("auto_allow_closed_scan", None)
         cleaned.pop("auto_401_action", None)
         cleaned.pop("auto_quota_action", None)
+        cleaned.pop("auto_recover_quota_resets", None)
         raw_name = str(item.get("name") or item.get("panel_name") or item.get("label") or "").strip()
         base_id = _panel_slug(cleaned.get("id") or cleaned.get("panel_id") or raw_name or cleaned.get("base_url") or f"panel-{idx + 1}") or f"panel-{idx + 1}"
         panel_id = base_id
@@ -1485,6 +1838,10 @@ class WebState:
             self.conf["auto_interval_minutes"] = _i(self.conf.get("auto_check_interval_minutes"), 30, 1, 1440)
         if "auto_allow_closed_scan" in self.conf:
             self.conf["auto_allow_scan_closed"] = bool(self.conf.get("auto_allow_closed_scan"))
+        if "auto_recover_quota_resets" in self.conf and "auto_recover_quota_reset" not in self.conf:
+            self.conf["auto_recover_quota_reset"] = bool(self.conf.get("auto_recover_quota_resets"))
+        if "auto_recover_quota_reset" in self.conf:
+            self.conf["auto_recover_quota_reset"] = bool(self.conf.get("auto_recover_quota_reset"))
         if "auto_401_action" in self.conf:
             a401 = str(self.conf.get("auto_401_action") or "").strip().lower()
             self.conf["auto_action_401"] = "仅标记" if a401 in ("mark", "only_mark", "仅标记") else "删除"
@@ -1500,6 +1857,7 @@ class WebState:
         self.conf.pop("auto_allow_closed_scan", None)
         self.conf.pop("auto_401_action", None)
         self.conf.pop("auto_quota_action", None)
+        self.conf.pop("auto_recover_quota_resets", None)
         self._normalize_panels_locked()
 
     def _panel_defs_locked(self):
@@ -1795,9 +2153,15 @@ class WebState:
             "auto_quota_action": "delete" if aq in ("delete", "del", "remove", "删除") else ("mark" if aq in ("mark", "only_mark", "仅标记") else "close"),
             "auto_allow_closed_scan": bool(cfg.get("auto_allow_scan_closed", False)),
             "auto_keep_active_count": _i(cfg.get("auto_keep_active_count"), 0, 0, 99999),
+            "auto_recover_quota_reset": bool(cfg.get("auto_recover_quota_reset", False)),
             "panels": panels,
         }
         return pub
+
+    def delete_stats_snapshot(self):
+        with self.lock:
+            panel_defs = {str(pid): dict(panel or {}) for pid, panel in self.panel_defs.items()}
+        return _collect_delete_stats(self.delete_history_path, panel_defs=panel_defs)
 
     def snapshot(self):
         rows = []
@@ -1832,6 +2196,7 @@ class WebState:
             "summary": summary,
             "auto": {"running": self.auto_running, "status": self.auto_status, "last_summary": dict(self.auto_last or {})},
             "config": self._public_config(),
+            "deletion_stats": self.delete_stats_snapshot(),
         }
 
     def refresh(self, panel_id=None):
@@ -2050,28 +2415,86 @@ class WebState:
                                 interval_minutes = 30
                             next_run[pid] = time.time() + interval_minutes * 60
                     with self.lock:
-                        self.auto_last = {"panels": cycle_results, "updated_at": int(time.time())}
+                        self.auto_last = {"trigger": "auto_patrol", "panels": cycle_results, "updated_at": int(time.time())}
+                    self._clear_active_panel()
+                    continue
+
+                recovery_due = []
+                next_recovery = []
+                for idx, total, pid, panel, state in current_panels:
+                    try:
+                        plan = state.quota_reset_recovery_plan(now)
+                    except Exception as e:
+                        plan = {"enabled": False, "due_names": [], "next_ts": 0.0, "error": str(e)}
+                    due_names = list(plan.get("due_names") or [])
+                    next_ts = float(plan.get("next_ts") or 0)
+                    if due_names:
+                        recovery_due.append((idx, total, pid, panel, state, due_names))
+                    elif next_ts > 0:
+                        next_recovery.append((next_ts, idx, total, pid, panel, state))
+
+                if recovery_due:
+                    cycle_results = []
+                    for idx, total, pid, panel, state, due_names in recovery_due:
+                        if self.auto_stop.is_set():
+                            break
+                        self._set_active_panel(pid, idx, total)
+                        try:
+                            result = state.auto_recover_quota_reset_accounts(due_names, now_ts=now)
+                            cycle_results.append({
+                                "panel_id": pid,
+                                "panel_name": panel.get("name") or pid,
+                                "ok": True,
+                                "trigger": "quota_reset_recovery",
+                                "summary": result,
+                            })
+                            with self.lock:
+                                self.auto_status = "运行中"
+                        except Exception as e:
+                            cycle_results.append({
+                                "panel_id": pid,
+                                "panel_name": panel.get("name") or pid,
+                                "ok": False,
+                                "trigger": "quota_reset_recovery",
+                                "error": str(e),
+                            })
+                            with self.lock:
+                                self.auto_status = f"部分异常: {panel.get('name') or pid}: {e}"
+                    with self.lock:
+                        self.auto_last = {"trigger": "quota_reset_recovery", "panels": cycle_results, "updated_at": int(time.time())}
                     self._clear_active_panel()
                     continue
 
                 next_pid = min((pid for _, _, pid, _, _ in current_panels), key=lambda pid: next_run.get(pid, now + 30))
                 next_panel = self.panel_defs.get(next_pid) or {}
-                left = max(1, int(next_run.get(next_pid, now + 30) - now))
+                next_event_ts = float(next_run.get(next_pid, now + 30))
+                next_message = f"下次巡检: {next_panel.get('name') or next_pid}，{{left}}秒后"
+                next_extra = {"panel_name": next_panel.get("name") or next_pid}
+                if next_recovery:
+                    recovery_ts, _, _, recovery_pid, recovery_panel, _ = min(next_recovery, key=lambda item: item[0])
+                    if recovery_ts < next_event_ts:
+                        next_pid = recovery_pid
+                        next_panel = recovery_panel
+                        next_event_ts = float(recovery_ts)
+                        next_message = f"下次额度恢复检查: {next_panel.get('name') or next_pid}，{{left}}秒后"
+                        next_extra = {"panel_name": next_panel.get("name") or next_pid}
+
+                left = max(1, int(next_event_ts - now))
                 self._clear_active_panel()
                 self._own_progress_start(
                     "auto_wait",
                     left,
                     label="自动巡检等待中",
-                    message=f"下次巡检: {next_panel.get('name') or next_pid}，{left}秒后",
-                    extra={"panel_name": next_panel.get("name") or next_pid},
+                    message=next_message.format(left=left),
+                    extra=next_extra,
                 )
                 waited = 0
                 while waited < left and not self.auto_stop.is_set():
-                    step = min(10, left - waited)
+                    step = min(AUTO_WAIT_STEP_SECONDS, left - waited)
                     if self.auto_stop.wait(step):
                         break
                     waited += step
-                    self._own_progress_update(done=waited, message=f"下次巡检: {next_panel.get('name') or next_pid}，{max(0, left - waited)}秒后")
+                    self._own_progress_update(done=waited, message=next_message.format(left=max(0, left - waited)), extra=next_extra)
 
             self._clear_active_panel()
             with self.lock:
@@ -2249,8 +2672,42 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:7px 6px;overflow:hidden;text-ov
 .paneltab{border:1px solid #f2bfd2;background:#fff;color:var(--text);padding:7px 14px;border-radius:999px;cursor:pointer;transition:all .18s}
 .paneltab:hover{border-color:#f49abc;background:#fff2f8}
 .paneltab.active{background:linear-gradient(90deg,#ff78ac,#ff5a98);border-color:#ff5a98;color:#fff;box-shadow:0 8px 18px rgba(255,90,152,.22)}
+.paneltab:disabled{opacity:.7;cursor:wait}
 .panelbar-note{margin-top:8px}
-@media (max-width:980px){.row{grid-template-columns:repeat(6,minmax(80px,1fr))}.s6,.s5,.s4,.s3,.s2{grid-column:span 6}.table-wrap{max-height:45vh}}
+.title-row{display:flex;justify-content:space-between;gap:10px;align-items:flex-start;flex-wrap:wrap;margin-bottom:8px}
+.title-actions{display:flex;gap:8px;flex-wrap:wrap}
+.btn.soft{background:#fff;border-color:#f2bfd2;color:#b24b79}
+.btn.soft:hover{background:#fff1f7;color:#a63e6f}
+.settings-shell{padding-bottom:2px}
+.settings-shell.collapsed{display:none}
+.panel-manager-sub{font-size:12px;color:#8a5d73;margin-top:-2px}
+.panel-manager{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:8px}
+.panel-card{border:1px solid var(--line2);background:linear-gradient(180deg,#fff8fc,#fff);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:10px;min-height:156px;box-shadow:0 8px 18px rgba(214,95,144,.06)}
+.panel-card.active{border-color:#ff8fbe;box-shadow:0 10px 22px rgba(255,90,152,.18);background:linear-gradient(180deg,#fff0f7,#fff)}
+.panel-card.disabled{opacity:.72}
+.panel-card-top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.panel-card-title{font-size:16px;font-weight:700;color:#5a3146;line-height:1.3}
+.panel-card-url{font-size:12px;color:#8a5d73;word-break:break-all;line-height:1.45}
+.panel-badges{display:flex;gap:6px;flex-wrap:wrap}
+.panel-badge{display:inline-flex;align-items:center;padding:3px 8px;border-radius:999px;font-size:12px;border:1px solid #f2bfd2;background:#fff4fa;color:#b24b79}
+.panel-badge.active{background:#ffe0ef;border-color:#ff9cc4;color:#b34072}
+.panel-badge.ok{background:#eefbf4;border-color:#b7e8c8;color:#2b7b4f}
+.panel-badge.off{background:#f8f1f5;border-color:#ead8e1;color:#8f6b7c}
+.panel-card-meta{font-size:12px;color:#8a5d73;line-height:1.5}
+.panel-card-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto}
+.panel-card-actions .btn{padding:5px 10px;min-height:30px}
+.panel-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#8a5d73;white-space:nowrap}
+.panel-toggle input{width:16px;height:16px}
+.panel-manager-empty{border:1px dashed #ebb8cd;background:#fff8fc;border-radius:14px;padding:18px;color:#8a5d73;line-height:1.7}
+.panel-editor .row{margin-top:8px}
+.panel-editor .err{min-height:18px;color:#d73662;font-size:13px}
+.delete-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.delete-card{border:1px solid var(--line2);background:linear-gradient(180deg,#fff8fc,#fff);border-radius:12px;padding:12px 14px;min-height:86px}
+.delete-card .k{font-size:12px;color:#8a5d73}
+.delete-card .v{margin-top:6px;font-size:24px;font-weight:700;color:#c24f83}
+.delete-card .s{margin-top:6px;font-size:12px;line-height:1.45;color:#9a6b81}
+@media (max-width:980px){.row{grid-template-columns:repeat(6,minmax(80px,1fr))}.s6,.s5,.s4,.s3,.s2{grid-column:span 6}.table-wrap{max-height:45vh}.delete-stats,.panel-manager{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:720px){.panel-manager,.delete-stats{grid-template-columns:repeat(1,minmax(0,1fr))}}
 </style></head><body>
 <div class="login-mask" id="loginMask">
 <div class="login-card">
@@ -2265,15 +2722,19 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:7px 6px;overflow:hidden;text-ov
 <div class="window">
 <div class="topline"><div id="summaryLine">加载中...</div><div class="toolbar"><button class="btn" id="btnRefreshTop">刷新账号列表</button><button class="btn" id="btnHelp">使用说明</button><button class="btn danger" id="btnLogout">退出登录</button></div></div>
 <div class="panelbar" id="panelBar"><div class="panelbar-title">当前 CPA 工作区</div><div class="paneltabs" id="panelTabs"></div><div class="note panelbar-note" id="panelScopeLine">手动操作默认只作用当前面板；自动巡检仍会按所有启用面板轮询。</div></div>
+<div class="section">
+<div class="title-row">
+<div><div class="title">面板管理</div><div class="panel-manager-sub" id="panelManagerSummary">用卡片管理你的工作区，不再直接编辑 JSON。</div></div>
+<div class="title-actions"><button class="btn soft" id="btnSaveConfig">保存当前设置</button><button class="btn soft" id="btnToggleSettings">展开高级设置</button><button class="btn" id="btnPanelAdd">新增面板</button></div>
+</div>
+<div class="panel-manager" id="panelManagerList"></div>
+<div class="note" id="panelManagerHint">新增和编辑面板时只处理基础连接信息；详细并发、筛选和自动巡检策略可在“高级设置”里针对当前工作区调整。</div>
+</div>
+<div class="settings-shell collapsed" id="settingsShell">
 <div class="section"><div class="title">连接与检测参数</div><div class="row">
+<textarea id="panels_json" style="display:none"></textarea>
 <div class="field s6"><label>管理端地址 (base_url)</label><input id="base_url" placeholder="https://your-cliproxy-host"></div>
 <div class="field s6"><label>访问令牌 (token / cpa_password)</label><input id="token" type="password"></div>
-<div class="field" style="grid-column:1/-1;align-items:flex-start"><label style="padding-top:6px">多面板 JSON</label><textarea id="panels_json" placeholder='留空则使用上面的单面板配置。多面板示例:
-[
-  {"name":"面板A","base_url":"https://a.example.com","token":"token-a"},
-  {"name":"面板B","base_url":"https://b.example.com","token":"token-b"}
-]'></textarea></div>
-<div class="note" style="grid-column:1/-1">留空表示继续使用单面板配置；填写后会按 <code>panels</code> 数组统一监控多个 CPA 面板。每个面板项也可以单独覆写 <code>target_type</code>、<code>provider</code>、自动巡检等字段。</div>
 <div class="field s2"><label>401 检测并发</label><input id="workers" type="number"></div>
 <div class="field s2"><label>额度检测并发</label><input id="quota_workers" type="number"></div>
 <div class="field s2"><label>删除并发</label><input id="delete_workers" type="number"></div>
@@ -2293,8 +2754,15 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:7px 6px;overflow:hidden;text-ov
 <div class="field s2"><label>401 账号处理</label><select id="auto_401_action"><option value="delete">删除</option><option value="mark">仅标记</option></select></div>
 <div class="field s2"><label>额度耗尽账号处理</label><select id="auto_quota_action"><option value="close">关闭</option><option value="delete">删除</option><option value="mark">仅标记</option></select></div>
 <div class="field s4"><label><input id="auto_allow_closed_scan" type="checkbox" style="width:auto;height:auto">不足时允许从已关闭账号补齐</label></div>
+<div class="field s4"><label><input id="auto_recover_quota_reset" type="checkbox" style="width:auto;height:auto">额度重置后自动尝试恢复</label></div>
 <div class="s2" style="display:flex;gap:8px"><button class="btn" id="btnAutoStart">启动自动巡检</button><button class="btn" id="btnAutoStop">停止</button></div>
 </div><div class="note" id="autoLine">自动巡检状态: 未启动</div></div>
+</div>
+<div class="section"><div class="title">删除统计</div>
+<div class="delete-stats" id="deleteStatsGrid"></div>
+<div class="note" id="deleteStatsLine">统计加载中...</div>
+<div class="note" id="deleteStatsRecent" style="margin-top:6px"></div>
+</div>
 <div class="section"><div class="title">筛选与搜索</div><div class="row">
 <div class="field s4"><label>关键词</label><input id="keyword" placeholder="账号/邮箱/错误信息"></div>
 <div class="field s2"><label>状态筛选</label><select id="statusFilter"><option value="all">全部</option><option value="standby">备用</option><option value="active">活跃</option><option value="unknown">未知</option><option value="closed">已关闭</option><option value="invalid_401">401无效</option><option value="invalid_quota">额度耗尽</option></select></div>
@@ -2310,7 +2778,7 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:7px 6px;overflow:hidden;text-ov
 <div class="note" id="actionLine">就绪</div></div>
 <div class="table-wrap"><div class="scroll"><table><thead><tr><th style="width:42px">#</th><th style="width:320px">账号 / 邮箱</th><th style="width:120px">状态</th><th>额度详情</th><th style="width:290px">错误信息</th></tr></thead><tbody id="rowsBody"></tbody></table></div></div>
 <div class="statusbar"><div id="footLeft">显示 0 / 0 个账号</div><div>HsMirageAI小站:ai.hsnb.fun</div></div></div>
-<div class="modal-mask" id="helpMask"><div class="modal"><h3>使用说明</h3><pre>1. 单面板可直接填写 base_url 和 token；多面板请在“多面板 JSON”中填写 panels 数组。
+<div class="modal-mask" id="helpMask"><div class="modal"><h3>使用说明</h3><pre>1. 单面板可直接填写 base_url 和 token；多面板请在“面板管理”里新增工作区。
 2. 双击表格行可勾选/取消；也可以用全选按钮。
 3. 检测类按钮支持 401、额度、联合检测。
 4. 账号动作支持关闭、恢复、加入/移出备用、永久删除。
@@ -2318,11 +2786,28 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:7px 6px;overflow:hidden;text-ov
 6. 恢复已关闭：默认检查全部非备用的已关闭账号；可按筛选缩小范围。
 7. 备用转活跃：仅对勾选的备用账号做401+额度检测后再开启。
 8. 所有耗时操作都会显示进度条、预计剩余时间和实时统计。
-9. 多面板模式下，上方标签切换的是“当前工作区”；手动操作默认只针对当前面板，自动巡检仍按所有启用面板执行。</pre><div style="text-align:right"><button class="btn" id="btnHelpClose">关闭</button></div></div></div>
+9. 多面板模式下，上方标签切换的是“当前工作区”；手动操作默认只针对当前面板，自动巡检仍按所有启用面板执行。
+10. 连接、并发和自动巡检等详细设置默认折叠，按需展开“高级设置”即可。</pre><div style="text-align:right"><button class="btn" id="btnHelpClose">关闭</button></div></div></div>
+<div class="modal-mask" id="panelEditorMask"><div class="modal panel-editor">
+<h3 id="panelEditorTitle">新增面板</h3>
+<div class="row">
+<div class="field s4"><label>面板名称</label><input id="panelEditName" maxlength="80" placeholder="例如 Team池"></div>
+<div class="field s6"><label>管理端地址</label><input id="panelEditBaseUrl" maxlength="300" placeholder="https://panel.example.com"></div>
+<div class="field s2"><label>是否启用</label><select id="panelEditEnabled"><option value="true">启用</option><option value="false">停用</option></select></div>
+<div class="field" style="grid-column:1/-1"><label style="min-width:72px">访问令牌</label><input id="panelEditToken" type="password" maxlength="300" placeholder="token / cpa_password"></div>
+</div>
+<div class="note">这里维护面板基础连接信息。当前面板更细的筛选、并发和自动巡检参数仍在“高级设置”里调整。</div>
+<div class="err" id="panelEditorErr"></div>
+<div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn soft" id="btnPanelEditorCancel" type="button">取消</button><button class="btn" id="btnPanelEditorSave" type="button">保存面板</button></div>
+</div></div>
 <script>
 const IDS=["base_url","token","target_type","provider","workers","quota_workers","delete_workers","close_workers","enable_workers","timeout","retries","weekly_quota_threshold","primary_quota_threshold","chatgpt_account_id","auto_check_interval_minutes","auto_401_action","auto_quota_action","auto_keep_active_count"];
 const NUM=new Set(["workers","quota_workers","delete_workers","close_workers","enable_workers","timeout","retries","weekly_quota_threshold","primary_quota_threshold","auto_check_interval_minutes","auto_keep_active_count"]);
 const SEL=new Set();let ROWS=[];let SUM={total:0,active:0,unknown:0,closed:0,standby:0,invalid_401:0,invalid_quota:0,panels:0};let FULL_CONFIG={};let ACTIVE_PANEL_ID="";let AUTO_STATE={};
+let PANEL_SWITCH_REQ=0;
+let DELETE_STATS={tracking_started_at:0,global:{last_24h:0,last_7d:0,total:0,by_source:{manual_delete:0,auto_401_delete:0,auto_quota_delete:0},last_event:null},panels:{},recent_events:[]};
+let SETTINGS_COLLAPSED=true;
+let PANEL_EDITOR_ID="";
 const AUTH={enabled:false,authenticated:false};
 const esc=t=>String(t??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 function showLogin(msg=""){const m=document.getElementById("loginMask");if(m)m.style.display="flex";document.getElementById("loginErr").textContent=msg||""}
@@ -2330,26 +2815,46 @@ function hideLogin(){const m=document.getElementById("loginMask");if(m)m.style.d
 function setLoginHint(text){const n=document.getElementById("loginHint");if(!n)return;if(text){n.style.display="block";n.textContent=text}else{n.style.display="none";n.textContent=""}}
 async function loadAuthState(){const d=await j("/api/auth/state");AUTH.enabled=!!d.enabled;AUTH.authenticated=!!d.authenticated;setLoginHint(d.config_error||"");if(AUTH.enabled&&!AUTH.authenticated)showLogin();else hideLogin();return d}
 function dclone(v){return JSON.parse(JSON.stringify(v??{}))}
-function panelSlug(v){const text=String(v??"").trim().toLowerCase();let out="";let dashed=false;for(const ch of text){if(/[a-z0-9]/.test(ch)){out+=ch;dashed=false}else if(out&&!dashed){out+="-";dashed=true}}return out.replace(/^-+|-+$/g,"")}
+function isPanelSlugChar(ch){return !!(ch&&/[\p{L}\p{N}]/u.test(ch))}
+function panelSlug(v){const text=String(v??"").trim().toLowerCase();let out="";let dashed=false;for(const ch of text){if(isPanelSlugChar(ch)){out+=ch;dashed=false}else if(out&&!dashed){out+="-";dashed=true}}return out.replace(/^-+|-+$/g,"")}
 function normalizePanels(panels){if(!Array.isArray(panels))return[];const used=new Set();const out=[];for(let i=0;i<panels.length;i++){const src=panels[i];if(!src||typeof src!=="object")continue;const p={...src};const base=panelSlug(p.id||p.panel_id||p.name||p.label||p.base_url||`panel-${i+1}`)||`panel-${i+1}`;let id=base;let n=2;while(used.has(id)){id=`${base}-${n++}`}used.add(id);p.id=id;p.name=String(p.name||p.panel_name||p.label||`面板${i+1}`);out.push(p)}return out}
 function normalizeConfig(c){const cfg=(c&&typeof c==="object")?dclone(c):{};cfg.panels=normalizePanels(cfg.panels);return cfg}
 function readPanelsConfig(){const raw=(document.getElementById("panels_json").value||"").trim();if(!raw)return[];let parsed=[];try{parsed=JSON.parse(raw)}catch(e){throw new Error(`多面板 JSON 配置格式错误: ${e.message}`)}if(!Array.isArray(parsed))throw new Error("多面板 JSON 配置必须是数组");return normalizePanels(parsed)}
 function configuredPanels(cfg=FULL_CONFIG){return normalizePanels((cfg&&cfg.panels)||[])}
 function currentPanel(cfg=FULL_CONFIG){const panels=configuredPanels(cfg);if(!panels.length){ACTIVE_PANEL_ID="";return null}if(!panels.some(p=>p.id===ACTIVE_PANEL_ID))ACTIVE_PANEL_ID=panels[0].id;return panels.find(p=>p.id===ACTIVE_PANEL_ID)||panels[0]}
-function panelView(panel,cfg=FULL_CONFIG){const c=normalizeConfig(cfg);const p=panel||{};const auto401=String(p.auto_action_401??p.auto_401_action??c.auto_action_401??c.auto_401_action??"删除").trim().toLowerCase();const autoQuota=String(p.auto_action_quota??p.auto_quota_action??c.auto_action_quota??c.auto_quota_action??"关闭").trim().toLowerCase();return{base_url:p.base_url??c.base_url??"",token:p.token??p.cpa_password??c.token??c.cpa_password??"",target_type:p.target_type??c.target_type??"",provider:p.provider??c.provider??"",workers:p.workers??c.workers??0,quota_workers:p.quota_workers??c.quota_workers??0,delete_workers:p.delete_workers??c.delete_workers??0,close_workers:p.close_workers??c.close_workers??0,enable_workers:p.enable_workers??c.enable_workers??0,timeout:p.timeout??c.timeout??0,retries:p.retries??c.retries??0,weekly_quota_threshold:p.weekly_quota_threshold??c.weekly_quota_threshold??0,primary_quota_threshold:p.primary_quota_threshold??c.primary_quota_threshold??0,chatgpt_account_id:p.chatgpt_account_id??c.chatgpt_account_id??"",auto_check_interval_minutes:p.auto_interval_minutes??p.auto_check_interval_minutes??c.auto_interval_minutes??c.auto_check_interval_minutes??0,auto_401_action:(auto401==="mark"||auto401==="only_mark"||auto401==="仅标记")?"mark":"delete",auto_quota_action:(autoQuota==="delete"||autoQuota==="del"||autoQuota==="remove"||autoQuota==="删除")?"delete":((autoQuota==="mark"||autoQuota==="only_mark"||autoQuota==="仅标记")?"mark":"close"),auto_keep_active_count:p.auto_keep_active_count??c.auto_keep_active_count??0,auto_allow_closed_scan:!!(p.auto_allow_scan_closed??p.auto_allow_closed_scan??c.auto_allow_scan_closed??c.auto_allow_closed_scan??false)}}
-function writeFieldValues(source){for(const id of IDS){const e=document.getElementById(id);if(!e)continue;e.value=(source&&source[id]!==undefined&&source[id]!==null)?source[id]:""}document.getElementById("auto_allow_closed_scan").checked=!!(source&&source.auto_allow_closed_scan)}
-function readFieldValues(){const out={};for(const id of IDS){const e=document.getElementById(id);if(!e)continue;out[id]=NUM.has(id)?Number(e.value||0):e.value}out.auto_allow_closed_scan=!!document.getElementById("auto_allow_closed_scan").checked;return out}
+function panelView(panel,cfg=FULL_CONFIG){const c=normalizeConfig(cfg);const p=panel||{};const auto401=String(p.auto_action_401??p.auto_401_action??c.auto_action_401??c.auto_401_action??"删除").trim().toLowerCase();const autoQuota=String(p.auto_action_quota??p.auto_quota_action??c.auto_action_quota??c.auto_quota_action??"关闭").trim().toLowerCase();return{base_url:p.base_url??c.base_url??"",token:p.token??p.cpa_password??c.token??c.cpa_password??"",target_type:p.target_type??c.target_type??"",provider:p.provider??c.provider??"",workers:p.workers??c.workers??0,quota_workers:p.quota_workers??c.quota_workers??0,delete_workers:p.delete_workers??c.delete_workers??0,close_workers:p.close_workers??c.close_workers??0,enable_workers:p.enable_workers??c.enable_workers??0,timeout:p.timeout??c.timeout??0,retries:p.retries??c.retries??0,weekly_quota_threshold:p.weekly_quota_threshold??c.weekly_quota_threshold??0,primary_quota_threshold:p.primary_quota_threshold??c.primary_quota_threshold??0,chatgpt_account_id:p.chatgpt_account_id??c.chatgpt_account_id??"",auto_check_interval_minutes:p.auto_interval_minutes??p.auto_check_interval_minutes??c.auto_interval_minutes??c.auto_check_interval_minutes??0,auto_401_action:(auto401==="mark"||auto401==="only_mark"||auto401==="仅标记")?"mark":"delete",auto_quota_action:(autoQuota==="delete"||autoQuota==="del"||autoQuota==="remove"||autoQuota==="删除")?"delete":((autoQuota==="mark"||autoQuota==="only_mark"||autoQuota==="仅标记")?"mark":"close"),auto_keep_active_count:p.auto_keep_active_count??c.auto_keep_active_count??0,auto_allow_closed_scan:!!(p.auto_allow_scan_closed??p.auto_allow_closed_scan??c.auto_allow_closed_scan??c.auto_allow_closed_scan??false),auto_recover_quota_reset:!!(p.auto_recover_quota_reset??c.auto_recover_quota_reset??false)}}
+function writeFieldValues(source){for(const id of IDS){const e=document.getElementById(id);if(!e)continue;e.value=(source&&source[id]!==undefined&&source[id]!==null)?source[id]:""}document.getElementById("auto_allow_closed_scan").checked=!!(source&&source.auto_allow_closed_scan);document.getElementById("auto_recover_quota_reset").checked=!!(source&&source.auto_recover_quota_reset)}
+function readFieldValues(){const out={};for(const id of IDS){const e=document.getElementById(id);if(!e)continue;out[id]=NUM.has(id)?Number(e.value||0):e.value}out.auto_allow_closed_scan=!!document.getElementById("auto_allow_closed_scan").checked;out.auto_recover_quota_reset=!!document.getElementById("auto_recover_quota_reset").checked;return out}
 function writePanelsTextarea(cfg=FULL_CONFIG){const panelsEl=document.getElementById("panels_json");if(panelsEl)panelsEl.value=configuredPanels(cfg).length?JSON.stringify(configuredPanels(cfg),null,2):""}
-function renderPanelTabs(){const wrap=document.getElementById("panelTabs");const bar=document.getElementById("panelBar");const panels=configuredPanels();if(!panels.length){wrap.innerHTML='<span class="note">当前为单面板模式</span>';bar.style.display="block";document.getElementById("panelScopeLine").textContent="当前为单面板工作区；如需切换式多面板，请在下方 JSON 中配置 panels。";return}const current=currentPanel();wrap.innerHTML=panels.map(p=>`<button class="paneltab${current&&p.id===current.id?" active":""}" data-panel-id="${esc(p.id)}">${esc(p.name||p.id)}</button>`).join("");document.getElementById("panelScopeLine").textContent=`当前工作区: ${(current&&current.name)||"-"}。手动操作只作用这个面板；自动巡检仍会按所有启用面板轮询。`}
-function renderWorkspaceFields(){const panel=currentPanel();if(panel)writeFieldValues(panelView(panel));else writeFieldValues(panelView(null));renderPanelTabs()}
-function applyCurrentWorkspaceToConfig(){let cfg=normalizeConfig(FULL_CONFIG);cfg.panels=readPanelsConfig();const fields=readFieldValues();if(cfg.panels.length){let panel=currentPanel(cfg);if(!panel)panel=cfg.panels[0]||null;if(panel){Object.assign(panel,{base_url:fields.base_url,token:fields.token,cpa_password:fields.token,target_type:fields.target_type,provider:fields.provider,workers:fields.workers,quota_workers:fields.quota_workers,delete_workers:fields.delete_workers,close_workers:fields.close_workers,enable_workers:fields.enable_workers,timeout:fields.timeout,retries:fields.retries,weekly_quota_threshold:fields.weekly_quota_threshold,primary_quota_threshold:fields.primary_quota_threshold,chatgpt_account_id:fields.chatgpt_account_id,auto_interval_minutes:fields.auto_check_interval_minutes,auto_action_401:fields.auto_401_action==="mark"?"仅标记":"删除",auto_action_quota:fields.auto_quota_action==="delete"?"删除":(fields.auto_quota_action==="mark"?"仅标记":"关闭"),auto_keep_active_count:fields.auto_keep_active_count,auto_allow_scan_closed:fields.auto_allow_closed_scan})}}else{Object.assign(cfg,{base_url:fields.base_url,token:fields.token,cpa_password:fields.token,target_type:fields.target_type,provider:fields.provider,workers:fields.workers,quota_workers:fields.quota_workers,delete_workers:fields.delete_workers,close_workers:fields.close_workers,enable_workers:fields.enable_workers,timeout:fields.timeout,retries:fields.retries,weekly_quota_threshold:fields.weekly_quota_threshold,primary_quota_threshold:fields.primary_quota_threshold,chatgpt_account_id:fields.chatgpt_account_id,auto_interval_minutes:fields.auto_check_interval_minutes,auto_action_401:fields.auto_401_action==="mark"?"仅标记":"删除",auto_action_quota:fields.auto_quota_action==="delete"?"删除":(fields.auto_quota_action==="mark"?"仅标记":"关闭"),auto_keep_active_count:fields.auto_keep_active_count,auto_allow_scan_closed:fields.auto_allow_closed_scan})}FULL_CONFIG=normalizeConfig(cfg);writePanelsTextarea(FULL_CONFIG);return FULL_CONFIG}
+function shortUrl(v){try{const u=new URL(String(v||""));return `${u.protocol}//${u.host}`}catch(_){return String(v||"").replace(/^https?:\/\//,"")||"-"}}
+function renderSettingsVisibility(){const shell=document.getElementById("settingsShell");const btn=document.getElementById("btnToggleSettings");if(shell)shell.classList.toggle("collapsed",!!SETTINGS_COLLAPSED);if(btn)btn.textContent=SETTINGS_COLLAPSED?"展开高级设置":"收起高级设置"}
+function panelIndexById(id,cfg=FULL_CONFIG){return configuredPanels(cfg).findIndex(p=>p.id===id)}
+function rootPanelDraft(cfg=FULL_CONFIG){return{name:"默认面板",base_url:cfg.base_url||"",token:cfg.token||cfg.cpa_password||"",enabled:true}}
+function upsertPanels(nextPanels,activeId=""){const cfg=normalizeConfig(FULL_CONFIG);cfg.panels=normalizePanels(nextPanels);FULL_CONFIG=normalizeConfig(cfg);if(activeId)ACTIVE_PANEL_ID=String(activeId);const panels=configuredPanels(FULL_CONFIG);if(!panels.length){ACTIVE_PANEL_ID=""}else if(!panels.some(p=>p.id===ACTIVE_PANEL_ID)){ACTIVE_PANEL_ID=panels[0].id}writePanelsTextarea(FULL_CONFIG);return FULL_CONFIG}
+function renderPanelTabs(){const wrap=document.getElementById("panelTabs");const bar=document.getElementById("panelBar");const panels=configuredPanels();if(!panels.length){wrap.innerHTML='<span class="note">当前为单面板模式</span>';bar.style.display="block";document.getElementById("panelScopeLine").textContent="当前为单面板工作区。点击下方“新增面板”后即可切换为多面板管理。";return}const current=currentPanel();wrap.innerHTML=panels.map(p=>`<button class="paneltab${current&&p.id===current.id?" active":""}" data-panel-id="${esc(p.id)}">${esc(p.name||p.id)}</button>`).join("");document.getElementById("panelScopeLine").textContent=`当前工作区: ${(current&&current.name)||"-"}。手动操作只作用这个面板；自动巡检仍会按所有启用面板轮询。`}
+function renderPanelManager(){const list=document.getElementById("panelManagerList");const summary=document.getElementById("panelManagerSummary");const hint=document.getElementById("panelManagerHint");if(!list)return;const panels=configuredPanels();const current=currentPanel();if(!panels.length){const root=rootPanelDraft(FULL_CONFIG);list.innerHTML=`<div class="panel-manager-empty">当前还是单面板模式。你可以继续直接使用当前连接，也可以点击右上角“新增面板”，把它切换成更直观的多面板工作区管理。<br>当前连接: <b>${esc(shortUrl(root.base_url))}</b></div>`;if(summary)summary.textContent="当前为单面板模式，暂未创建独立工作区卡片。";if(hint)hint.textContent="创建第一个面板后，这里会显示卡片式工作区管理；高级设置仍然只编辑当前工作区。";return}list.innerHTML=panels.map(p=>{const currentMark=current&&p.id===current.id;const enabled=p.enabled!==false;const meta=[];if(p.target_type)meta.push(`类型: ${p.target_type}`);if(p.provider)meta.push(`Provider: ${p.provider}`);meta.push(enabled?"自动巡检可用":"已停用，不参与自动巡检");return`<div class="panel-card${currentMark?" active":""}${enabled?"":" disabled"}" data-panel-id="${esc(p.id)}"><div class="panel-card-top"><div><div class="panel-card-title">${esc(p.name||p.id)}</div><div class="panel-badges"><span class="panel-badge${currentMark?" active":""}">${currentMark?"当前工作区":"可切换工作区"}</span><span class="panel-badge ${enabled?"ok":"off"}">${enabled?"已启用":"已停用"}</span></div></div><label class="panel-toggle"><input type="checkbox" data-panel-toggle="enabled" data-panel-id="${esc(p.id)}" ${enabled?"checked":""}>启用</label></div><div class="panel-card-url">${esc(shortUrl(p.base_url))}</div><div class="panel-card-meta">${esc(meta.join(" · "))}</div><div class="panel-card-actions"><button class="btn soft" data-panel-action="switch" data-panel-id="${esc(p.id)}">进入工作区</button><button class="btn soft" data-panel-action="edit" data-panel-id="${esc(p.id)}">编辑</button><button class="btn soft" data-panel-action="duplicate" data-panel-id="${esc(p.id)}">复制</button><button class="btn danger" data-panel-action="delete" data-panel-id="${esc(p.id)}">删除</button></div></div>`}).join("");const enabledCount=panels.filter(p=>p.enabled!==false).length;if(summary)summary.textContent=`共 ${panels.length} 个工作区，已启用 ${enabledCount} 个${current?`，当前为 ${current.name}`:""}`;if(hint)hint.textContent="卡片只维护面板基础连接信息。更细的并发、筛选和自动巡检参数，会跟随当前工作区在下方高级设置中编辑。"}
+function openPanelEditor(id=""){const cfg=applyCurrentWorkspaceToConfig();const panels=configuredPanels(cfg);const editing=panels.find(p=>p.id===id)||null;const seed=!panels.length?rootPanelDraft(cfg):null;const draft=editing?{name:editing.name||"",base_url:editing.base_url||"",token:editing.token||editing.cpa_password||"",enabled:editing.enabled!==false}:{name:(seed&&seed.name)||`面板${panels.length+1}`,base_url:(seed&&seed.base_url)||"",token:(seed&&seed.token)||"",enabled:seed?seed.enabled!==false:true};PANEL_EDITOR_ID=editing?editing.id:"";document.getElementById("panelEditorTitle").textContent=editing?"编辑面板":"新增面板";document.getElementById("panelEditName").value=draft.name||"";document.getElementById("panelEditBaseUrl").value=draft.base_url||"";document.getElementById("panelEditToken").value=draft.token||"";document.getElementById("panelEditEnabled").value=draft.enabled===false?"false":"true";document.getElementById("panelEditorErr").textContent="";document.getElementById("panelEditorMask").style.display="flex"}
+function closePanelEditor(){PANEL_EDITOR_ID="";document.getElementById("panelEditorMask").style.display="none";document.getElementById("panelEditorErr").textContent=""}
+async function persistConfig(message="配置已保存"){try{document.getElementById("actionLine").textContent="保存中...";const d=await j("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"state",config:rcfg(),active_panel_id:ACTIVE_PANEL_ID||""})});if(d.state)sync(d.state);document.getElementById("actionLine").textContent=message||"配置已保存"}catch(e){if(e.code===401){showLogin(e.message);return}document.getElementById("actionLine").textContent=`失败: ${e.message}`}}
+async function savePanelEditor(){const name=(document.getElementById("panelEditName").value||"").trim();const baseUrl=(document.getElementById("panelEditBaseUrl").value||"").trim();const token=(document.getElementById("panelEditToken").value||"").trim();const enabled=document.getElementById("panelEditEnabled").value!=="false";const errEl=document.getElementById("panelEditorErr");if(!name){errEl.textContent="请输入面板名称";return}if(!baseUrl){errEl.textContent="请输入管理端地址";return}if(!/^https?:\/\//i.test(baseUrl)){errEl.textContent="管理端地址必须以 http:// 或 https:// 开头";return}if(!token){errEl.textContent="请输入访问令牌";return}const cfg=applyCurrentWorkspaceToConfig();const panels=configuredPanels(cfg);let activeTarget=PANEL_EDITOR_ID||"";if(PANEL_EDITOR_ID){const idx=panelIndexById(PANEL_EDITOR_ID,cfg);if(idx<0){errEl.textContent="要编辑的面板不存在";return}panels[idx]={...panels[idx],name,base_url:baseUrl,token,cpa_password:token,enabled,id:PANEL_EDITOR_ID}}else{activeTarget=panelSlug(name)||`panel-${panels.length+1}`;panels.push({id:activeTarget,name,base_url:baseUrl,token,cpa_password:token,enabled})}const editingId=PANEL_EDITOR_ID;upsertPanels(panels,activeTarget);renderWorkspaceFields();head();draw();closePanelEditor();await persistConfig(editingId?"面板已保存":"面板已新增")}
+function applyPanelViewToRoot(cfg,panel){const view=panelView(panel,cfg);Object.assign(cfg,{base_url:view.base_url,token:view.token,cpa_password:view.token,target_type:view.target_type,provider:view.provider,workers:view.workers,quota_workers:view.quota_workers,delete_workers:view.delete_workers,close_workers:view.close_workers,enable_workers:view.enable_workers,timeout:view.timeout,retries:view.retries,weekly_quota_threshold:view.weekly_quota_threshold,primary_quota_threshold:view.primary_quota_threshold,chatgpt_account_id:view.chatgpt_account_id,auto_interval_minutes:view.auto_check_interval_minutes,auto_action_401:view.auto_401_action==="mark"?"仅标记":"删除",auto_action_quota:view.auto_quota_action==="delete"?"删除":(view.auto_quota_action==="mark"?"仅标记":"关闭"),auto_keep_active_count:view.auto_keep_active_count,auto_allow_scan_closed:view.auto_allow_closed_scan,auto_recover_quota_reset:view.auto_recover_quota_reset})}
+function renderWorkspaceFields(){const panel=currentPanel();if(panel)writeFieldValues(panelView(panel));else writeFieldValues(panelView(null));renderPanelTabs();renderPanelManager();renderSettingsVisibility()}
+function applyCurrentWorkspaceToConfig(){let cfg=normalizeConfig(FULL_CONFIG);cfg.panels=readPanelsConfig();const fields=readFieldValues();if(cfg.panels.length){let panel=currentPanel(cfg);if(!panel)panel=cfg.panels[0]||null;if(panel){Object.assign(panel,{base_url:fields.base_url,token:fields.token,cpa_password:fields.token,target_type:fields.target_type,provider:fields.provider,workers:fields.workers,quota_workers:fields.quota_workers,delete_workers:fields.delete_workers,close_workers:fields.close_workers,enable_workers:fields.enable_workers,timeout:fields.timeout,retries:fields.retries,weekly_quota_threshold:fields.weekly_quota_threshold,primary_quota_threshold:fields.primary_quota_threshold,chatgpt_account_id:fields.chatgpt_account_id,auto_interval_minutes:fields.auto_check_interval_minutes,auto_action_401:fields.auto_401_action==="mark"?"仅标记":"删除",auto_action_quota:fields.auto_quota_action==="delete"?"删除":(fields.auto_quota_action==="mark"?"仅标记":"关闭"),auto_keep_active_count:fields.auto_keep_active_count,auto_allow_scan_closed:fields.auto_allow_closed_scan,auto_recover_quota_reset:fields.auto_recover_quota_reset})}}else{Object.assign(cfg,{base_url:fields.base_url,token:fields.token,cpa_password:fields.token,target_type:fields.target_type,provider:fields.provider,workers:fields.workers,quota_workers:fields.quota_workers,delete_workers:fields.delete_workers,close_workers:fields.close_workers,enable_workers:fields.enable_workers,timeout:fields.timeout,retries:fields.retries,weekly_quota_threshold:fields.weekly_quota_threshold,primary_quota_threshold:fields.primary_quota_threshold,chatgpt_account_id:fields.chatgpt_account_id,auto_interval_minutes:fields.auto_check_interval_minutes,auto_action_401:fields.auto_401_action==="mark"?"仅标记":"删除",auto_action_quota:fields.auto_quota_action==="delete"?"删除":(fields.auto_quota_action==="mark"?"仅标记":"关闭"),auto_keep_active_count:fields.auto_keep_active_count,auto_allow_scan_closed:fields.auto_allow_closed_scan,auto_recover_quota_reset:fields.auto_recover_quota_reset})}FULL_CONFIG=normalizeConfig(cfg);writePanelsTextarea(FULL_CONFIG);return FULL_CONFIG}
 function rcfg(){return applyCurrentWorkspaceToConfig()}
 function wcfg(c){FULL_CONFIG=normalizeConfig(c);currentPanel(FULL_CONFIG);writePanelsTextarea(FULL_CONFIG);renderWorkspaceFields()}
-function setActivePanel(id){try{const cfg=applyCurrentWorkspaceToConfig();if(id)ACTIVE_PANEL_ID=String(id);currentPanel(cfg);SEL.clear();renderWorkspaceFields();head();draw()}catch(e){document.getElementById("actionLine").textContent=`失败: ${e.message}`}}
+function setPanelTabsBusy(busy){document.querySelectorAll("#panelTabs .paneltab").forEach(btn=>{btn.disabled=!!busy})}
+function currentPanelRows(){const panel=currentPanel();return panel?ROWS.filter(r=>r.panel_id===panel.id):ROWS}
+async function refreshActivePanelData(panelId){const reqId=++PANEL_SWITCH_REQ;const targetId=String(panelId||ACTIVE_PANEL_ID||"");try{const d=await j("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"refresh",config:rcfg(),active_panel_id:targetId})});if(reqId!==PANEL_SWITCH_REQ)return;if(d.state)sync(d.state);const panel=currentPanel();document.getElementById("actionLine").textContent=panel?`已切换到 ${panel.name}，${d.message||"刷新完成"}`:(d.message||"刷新完成")}catch(e){if(reqId!==PANEL_SWITCH_REQ)return;if(e.code===401){showLogin(e.message);return}document.getElementById("actionLine").textContent=`失败: ${e.message}`}finally{if(reqId===PANEL_SWITCH_REQ)setPanelTabsBusy(false)}}
+async function setActivePanel(id){try{const cfg=applyCurrentWorkspaceToConfig();if(id)ACTIVE_PANEL_ID=String(id);const panel=currentPanel(cfg);SEL.clear();renderWorkspaceFields();head();draw();if(!panel)return;setPanelTabsBusy(true);document.getElementById("actionLine").textContent=`已切换到 ${panel.name}，正在刷新列表...`;await refreshActivePanelData(panel.id)}catch(e){setPanelTabsBusy(false);document.getElementById("actionLine").textContent=`失败: ${e.message}`}}
 function frows(){const kw=(document.getElementById("keyword").value||"").trim().toLowerCase();const st=document.getElementById("statusFilter").value||"all";const panel=currentPanel();return ROWS.filter(r=>{if(panel&&r.panel_id!==panel.id)return false;if(st!=="all"&&r.status_key!==st)return false;if(!kw)return true;return[r.panel_name,r.name,r.account,r.status,r.usage,r.error].join(" ").toLowerCase().includes(kw)})}
-function draw(){const rows=frows();const tb=document.getElementById("rowsBody");if(!rows.length){tb.innerHTML='<tr><td colspan="5">无数据</td></tr>'}else{tb.innerHTML=rows.map(r=>`<tr class="${SEL.has(r.row_key)?"sel":""}" data-key="${esc(r.row_key)}"><td><input type="checkbox" data-key="${esc(r.row_key)}" ${SEL.has(r.row_key)?"checked":""}></td><td title="${esc(r.account||r.name||"-")}">${esc(r.name||r.account||"-")}</td><td>${esc(r.status||"")}</td><td title="${esc(r.usage||"")}">${esc(r.usage||"")}</td><td title="${esc(r.error||"")}">${esc(r.error||"")}</td></tr>`).join("")}const panel=currentPanel();document.getElementById("footLeft").textContent=panel?`当前面板 ${panel.name}，显示 ${rows.length} / ${SUM.total||0} 个账号`:`显示 ${rows.length} / ${SUM.total||0} 个账号`}
-function head(auto=AUTO_STATE){const panel=currentPanel();const panelRows=panel?ROWS.filter(r=>r.panel_id===panel.id):ROWS;const panelSummary={total:panelRows.length,invalid_401:panelRows.filter(r=>r.status_key==="invalid_401").length,active:panelRows.filter(r=>r.status_key==="active").length,unknown:panelRows.filter(r=>r.status_key==="unknown").length,closed:panelRows.filter(r=>r.status_key==="closed").length,standby:panelRows.filter(r=>r.status_key==="standby").length};document.getElementById("summaryLine").textContent=panel?`当前面板 ${panel.name}: 总共=${panelSummary.total||0} 错误401=${panelSummary.invalid_401||0} 活跃=${panelSummary.active||0} 未知=${panelSummary.unknown||0} 已关闭=${panelSummary.closed||0} 备用=${panelSummary.standby||0} | 全部面板=${SUM.panels||0}`:`加载完成: 总共=${SUM.total||0} 错误401=${SUM.invalid_401||0} 活跃=${SUM.active||0} 未知=${SUM.unknown||0} 已关闭=${SUM.closed||0} 备用=${SUM.standby||0}`;document.getElementById("autoLine").textContent=`自动巡检状态: ${(auto&&auto.status)||"未启动"} (${auto&&auto.running?"运行中":"停止"})`}
-function sync(s){if(!s)return;wcfg(s.config||{});ROWS=Array.isArray(s.rows)?s.rows:[];SUM=s.summary||SUM;AUTO_STATE=s.auto||{};const ns=new Set(ROWS.map(x=>x.row_key));for(const n of Array.from(SEL)){if(!ns.has(n))SEL.delete(n)}head();draw()}
+function draw(){const rows=frows();const tb=document.getElementById("rowsBody");if(!rows.length){tb.innerHTML='<tr><td colspan="5">无数据</td></tr>'}else{tb.innerHTML=rows.map(r=>`<tr class="${SEL.has(r.row_key)?"sel":""}" data-key="${esc(r.row_key)}"><td><input type="checkbox" data-key="${esc(r.row_key)}" ${SEL.has(r.row_key)?"checked":""}></td><td title="${esc(r.account||r.name||"-")}">${esc(r.name||r.account||"-")}</td><td>${esc(r.status||"")}</td><td title="${esc(r.usage||"")}">${esc(r.usage||"")}</td><td title="${esc(r.error||"")}">${esc(r.error||"")}</td></tr>`).join("")}const panel=currentPanel();const panelRows=currentPanelRows();document.getElementById("footLeft").textContent=panel?`当前面板 ${panel.name}，显示 ${rows.length} / ${panelRows.length} 个账号`:`显示 ${rows.length} / ${SUM.total||0} 个账号`}
+function emptyDeleteBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,last_24h:0,last_7d:0,total:0,by_source:{manual_delete:0,auto_401_delete:0,auto_quota_delete:0},last_event:null}}
+function formatTs(ts){const n=Number(ts||0);if(!n)return"暂无";const d=new Date(n*1000);if(Number.isNaN(d.getTime()))return"暂无";const p=v=>String(v).padStart(2,"0");return`${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`}
+function deleteSourceLabel(src){return({manual_delete:"手动删除",auto_401_delete:"自动401删除",auto_quota_delete:"自动额度删除"}[String(src||"")]||String(src||"未知来源"))}
+function activeDeleteBucket(){const panel=currentPanel();if(!panel)return DELETE_STATS.global||emptyDeleteBucket();const panels=(DELETE_STATS&&DELETE_STATS.panels)||{};return panels[panel.id]||emptyDeleteBucket(panel.id,panel.name)}
+function renderDeleteStats(){const grid=document.getElementById("deleteStatsGrid");const line=document.getElementById("deleteStatsLine");const recentEl=document.getElementById("deleteStatsRecent");if(!grid||!line||!recentEl)return;const panel=currentPanel();const bucket=activeDeleteBucket();const bySource=bucket.by_source||{};const last=bucket.last_event||null;const scope=panel?`当前面板 ${panel.name}`:"全部面板";const cards=[{label:"近24小时删除",value:Number(bucket.last_24h||0),sub:`${scope}`},{label:"近7天删除",value:Number(bucket.last_7d||0),sub:"只统计真实删除"},{label:"累计删除",value:Number(bucket.total||0),sub:`手动 ${Number(bySource.manual_delete||0)} · 自动401 ${Number(bySource.auto_401_delete||0)} · 自动额度 ${Number(bySource.auto_quota_delete||0)}`},{label:"最近一次删除",value:last?`${Number(last.count||0)} 个`:"暂无",sub:last?`${last.panel_name||scope} · ${last.source_label||deleteSourceLabel(last.source)} · ${formatTs(last.ts)}`:"额度耗尽只关闭，不计入删除"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");const started=formatTs(DELETE_STATS&&DELETE_STATS.tracking_started_at);line.textContent=`${scope} · 统计开始于 ${started} · 旧版本未持久化的删除记录无法补回`;const recent=Array.isArray(DELETE_STATS&&DELETE_STATS.recent_events)?DELETE_STATS.recent_events:[];recentEl.textContent=recent.length?`最近删除事件: ${recent.slice(0,3).map(item=>`${formatTs(item.ts)} ${item.panel_name||item.panel_id||"-"} ${item.source_label||deleteSourceLabel(item.source)} ${Number(item.count||0)}个`).join(" | ")}`:"暂无历史删除事件。"}
+function head(auto=AUTO_STATE){const panel=currentPanel();const panelRows=currentPanelRows();const panelSummary={total:panelRows.length,invalid_401:panelRows.filter(r=>r.status_key==="invalid_401").length,active:panelRows.filter(r=>r.status_key==="active").length,unknown:panelRows.filter(r=>r.status_key==="unknown").length,closed:panelRows.filter(r=>r.status_key==="closed").length,standby:panelRows.filter(r=>r.status_key==="standby").length};document.getElementById("summaryLine").textContent=panel?`当前面板 ${panel.name}: 总共=${panelSummary.total||0} 错误401=${panelSummary.invalid_401||0} 活跃=${panelSummary.active||0} 未知=${panelSummary.unknown||0} 已关闭=${panelSummary.closed||0} 备用=${panelSummary.standby||0} | 全部面板=${SUM.panels||0}`:`加载完成: 总共=${SUM.total||0} 错误401=${SUM.invalid_401||0} 活跃=${SUM.active||0} 未知=${SUM.unknown||0} 已关闭=${SUM.closed||0} 备用=${SUM.standby||0}`;document.getElementById("autoLine").textContent=`自动巡检状态: ${(auto&&auto.status)||"未启动"} (${auto&&auto.running?"运行中":"停止"})`;renderDeleteStats()}
+function sync(s){if(!s)return;wcfg(s.config||{});ROWS=Array.isArray(s.rows)?s.rows:[];SUM=s.summary||SUM;AUTO_STATE=s.auto||{};DELETE_STATS=s.deletion_stats||DELETE_STATS;const ns=new Set(ROWS.map(x=>x.row_key));for(const n of Array.from(SEL)){if(!ns.has(n))SEL.delete(n)}head();draw()}
 async function j(url,opt){const r=await fetch(url,opt);let d={};try{d=await r.json()}catch(_){d={}}if(r.status===401){const e=new Error("未登录或会话已过期，请重新登录。");e.code=401;throw e}if(!r.ok||d&&d.ok===false)throw new Error((d&&d.error)||`HTTP ${r.status}`);return d}
 function detectRows(){const s=Array.from(SEL);return s.length?s:frows().map(x=>x.row_key)}
 
@@ -2411,7 +2916,7 @@ statsEl.innerHTML=html;
 }
 
 async function pollProgressOnce(){
-try{const d=await j("/api/progress");const p=d.progress||{};if(!p.op)return false;updateProgressUI(p);return!!p.running}
+try{const d=await j("/api/progress");DELETE_STATS=d.delete_stats||DELETE_STATS;renderDeleteStats();const p=d.progress||{};if(!p.op)return false;updateProgressUI(p);return!!p.running}
 catch(e){if(e.code===401){showLogin(e.message);stopProgressPoll()}return false}
 }
 
@@ -2446,7 +2951,9 @@ function stopAutoProgressPoll(){if(AUTO_PROGRESS_TIMER){clearInterval(AUTO_PROGR
 document.getElementById("keyword").addEventListener("input",draw);document.getElementById("statusFilter").addEventListener("change",draw);
 document.getElementById("rowsBody").addEventListener("change",e=>{const n=e.target&&e.target.dataset&&e.target.dataset.key;if(!n)return;e.target.checked?SEL.add(n):SEL.delete(n);draw()});
 document.getElementById("rowsBody").addEventListener("dblclick",e=>{const tr=e.target.closest("tr[data-key]");if(!tr)return;const n=tr.dataset.key;SEL.has(n)?SEL.delete(n):SEL.add(n);draw()});
-document.getElementById("panelTabs").addEventListener("click",e=>{const btn=e.target.closest("[data-panel-id]");if(!btn)return;setActivePanel(btn.dataset.panelId||"")});
+document.getElementById("panelTabs").addEventListener("click",async e=>{const btn=e.target.closest("[data-panel-id]");if(!btn||btn.disabled)return;await setActivePanel(btn.dataset.panelId||"")});
+document.getElementById("panelManagerList").addEventListener("click",async e=>{const btn=e.target.closest("[data-panel-action]");if(!btn)return;const action=btn.dataset.panelAction||"";const panelId=btn.dataset.panelId||"";if(action==="switch"){await setActivePanel(panelId);return}if(action==="edit"){openPanelEditor(panelId);return}const cfg=applyCurrentWorkspaceToConfig();const panels=configuredPanels(cfg);const idx=panelIndexById(panelId,cfg);if(idx<0)return;if(action==="duplicate"){const src=panels[idx]||{};const clone={...src,id:`${src.id||panelId}-copy`,name:`${src.name||"面板"} 副本`,enabled:src.enabled!==false};panels.splice(idx+1,0,clone);upsertPanels(panels,clone.id);renderWorkspaceFields();head();draw();await persistConfig("面板已复制");return}if(action==="delete"){if(!window.confirm(`确认删除工作区「${(panels[idx]&&panels[idx].name)||panelId}」？`))return;const removed=panels[idx];panels.splice(idx,1);if(!panels.length){const nextCfg=normalizeConfig(FULL_CONFIG);applyPanelViewToRoot(nextCfg,removed);nextCfg.panels=[];FULL_CONFIG=normalizeConfig(nextCfg);ACTIVE_PANEL_ID="";writePanelsTextarea(FULL_CONFIG)}else{const fallback=panels.find(p=>p.enabled!==false)||panels[0];upsertPanels(panels,(ACTIVE_PANEL_ID===panelId&&fallback)?fallback.id:ACTIVE_PANEL_ID)}renderWorkspaceFields();head();draw();await persistConfig("面板已删除")}});
+document.getElementById("panelManagerList").addEventListener("change",async e=>{const input=e.target.closest('[data-panel-toggle="enabled"]');if(!input)return;const panelId=input.dataset.panelId||"";const enabled=!!input.checked;const cfg=applyCurrentWorkspaceToConfig();const panels=configuredPanels(cfg);const idx=panelIndexById(panelId,cfg);if(idx<0)return;panels[idx]={...panels[idx],enabled};const fallback=enabled?panelId:((ACTIVE_PANEL_ID===panelId?(panels.find(p=>p.id!==panelId&&p.enabled!==false)||panels.find(p=>p.id!==panelId)||{}).id:ACTIVE_PANEL_ID)||"");upsertPanels(panels,fallback);renderWorkspaceFields();head();draw();await persistConfig(enabled?"面板已启用":"面板已停用")});
 document.getElementById("btnSelectAll").onclick=()=>{for(const r of frows())SEL.add(r.row_key);draw()};
 document.getElementById("btnSelectNone").onclick=()=>{SEL.clear();draw()};
 document.getElementById("btnRefreshTop").onclick=()=>run("refresh");
@@ -2464,6 +2971,12 @@ await run("auto_start");startAutoProgressPoll();
 document.getElementById("btnAutoStop").onclick=async()=>{
 await run("auto_stop");stopAutoProgressPoll();
 };
+document.getElementById("btnPanelAdd").onclick=()=>openPanelEditor();
+document.getElementById("btnPanelEditorCancel").onclick=()=>closePanelEditor();
+document.getElementById("btnPanelEditorSave").onclick=async()=>{await savePanelEditor()};
+document.getElementById("panelEditorMask").onclick=e=>{if(e.target.id==="panelEditorMask")closePanelEditor()};
+document.getElementById("btnToggleSettings").onclick=()=>{SETTINGS_COLLAPSED=!SETTINGS_COLLAPSED;renderSettingsVisibility()};
+document.getElementById("btnSaveConfig").onclick=async()=>{await persistConfig("当前工作区设置已保存")};
 document.getElementById("btnHelp").onclick=()=>document.getElementById("helpMask").style.display="flex";
 document.getElementById("btnHelpClose").onclick=()=>document.getElementById("helpMask").style.display="none";
 document.getElementById("helpMask").onclick=e=>{if(e.target.id==="helpMask")e.target.style.display="none"};
@@ -2581,7 +3094,7 @@ def run_web_mode(host, port, no_browser, ns):
             if self.path.startswith("/api/progress"):
                 if self._need_auth():
                     self._send(401, {"ok": False, "error": "unauthorized"}); return
-                self._send(200, {"ok": True, "progress": state.progress_snapshot()}); return
+                self._send(200, {"ok": True, "progress": state.progress_snapshot(), "delete_stats": state.delete_stats_snapshot()}); return
             if self.path.startswith("/api/state"):
                 if self._need_auth():
                     self._send(401, {"ok": False, "error": "unauthorized"}); return
