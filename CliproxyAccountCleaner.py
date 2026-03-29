@@ -10,6 +10,7 @@ Enhanced UI:
 import os
 import sys
 import argparse
+import base64
 import json
 import asyncio
 import threading
@@ -138,6 +139,90 @@ def as_json_obj(value):
     if isinstance(value, str):
         return safe_json_text(value)
     return {}
+
+
+def _first_header_value(headers, *names):
+    if not isinstance(headers, dict):
+        return ""
+    lowered = {str(k).lower(): v for k, v in headers.items()}
+    for name in names:
+        raw = lowered.get(str(name).lower())
+        if isinstance(raw, list):
+            for item in raw:
+                text = str(item or "").strip()
+                if text:
+                    return text
+        else:
+            text = str(raw or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def classify_401_response(api_call_data):
+    data = as_json_obj(api_call_data)
+    headers = data.get("header") if isinstance(data.get("header"), dict) else {}
+    body = as_json_obj(data.get("body"))
+    if not body:
+        encoded_error = _first_header_value(headers, "X-Error-Json")
+        if encoded_error:
+            try:
+                decoded = base64.b64decode(encoded_error).decode("utf-8", "ignore")
+                body = as_json_obj(decoded)
+            except Exception:
+                body = {}
+
+    err = body.get("error") if isinstance(body.get("error"), dict) else {}
+    code = str(
+        err.get("code")
+        or _first_header_value(headers, "X-Openai-Ide-Error-Code")
+        or _first_header_value(headers, "X-Openai-Authorization-Error")
+        or ""
+    ).strip()
+    message = str(err.get("message") or "").strip()
+    err_type = str(err.get("type") or "").strip()
+    merged = " ".join(part.lower() for part in (code, err_type, message) if part)
+
+    credential_tokens = (
+        "token_expired",
+        "expired",
+        "invalid_token",
+        "invalid_session",
+        "session_expired",
+        "session_invalid",
+        "session revoked",
+        "refresh_token",
+        "login_required",
+        "sign in again",
+        "signing in again",
+        "authentication token",
+        "credential",
+    )
+    deactivated_tokens = (
+        "deactivated",
+        "deactive",
+        "account_disabled",
+        "account_deactivated",
+        "workspace_user_disabled",
+        "user_disabled",
+        "disabled account",
+    )
+
+    kind = "other_401"
+    label = "其他401"
+    if any(token in merged for token in deactivated_tokens):
+        kind = "deactivated"
+        label = "账号停用"
+    elif any(token in merged for token in credential_tokens):
+        kind = "credential_issue"
+        label = "凭证失效"
+
+    return {
+        "kind": kind,
+        "label": label,
+        "code": code,
+        "message": message,
+    }
 
 
 def management_action_succeeded(status_code, payload, allow_no_content=False):
@@ -316,6 +401,10 @@ async def probe_accounts(
             "type": get_item_type(item),
             "status_code": None,
             "invalid_401": False,
+            "invalid_401_kind": "",
+            "invalid_401_label": "",
+            "invalid_401_code": "",
+            "invalid_401_message": "",
             "error": None,
         }
 
@@ -348,6 +437,12 @@ async def probe_accounts(
                             continue
 
                         result["invalid_401"] = (sc == 401)
+                        if result["invalid_401"]:
+                            reason = classify_401_response(data)
+                            result["invalid_401_kind"] = str(reason.get("kind") or "")
+                            result["invalid_401_label"] = str(reason.get("label") or "")
+                            result["invalid_401_code"] = str(reason.get("code") or "")
+                            result["invalid_401_message"] = str(reason.get("message") or "")
                         if sc is None:
                             result["error"] = "missing status_code in api-call response"
                         else:

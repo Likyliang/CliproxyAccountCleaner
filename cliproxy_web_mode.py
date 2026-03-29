@@ -77,6 +77,12 @@ DELETE_SOURCE_LABELS = {
     "auto_401_close": "自动401停用",
     "auto_quota_delete": "自动额度删除",
 }
+REVIEW_401_REASON_LABELS = {
+    "credential_issue": "凭证失效",
+    "deactivated": "账号停用",
+    "other_401": "其他401",
+    "unknown": "未分类",
+}
 AUTO_QUOTA_RESET_GRACE_SECONDS = 60
 AUTO_QUOTA_RESET_RETRY_SECONDS = 600
 AUTO_WAIT_STEP_SECONDS = 10
@@ -84,6 +90,13 @@ AUTO_WAIT_STEP_SECONDS = 10
 
 def _now_ts():
     return int(time.time())
+
+
+def _normalize_401_reason_kind(value):
+    raw = str(value or "").strip().lower()
+    if raw in REVIEW_401_REASON_LABELS:
+        return raw
+    return "unknown"
 
 
 def _delete_history_path(config_path):
@@ -186,6 +199,10 @@ def _read_review_401_unlocked(path):
                     "name": name,
                     "account": str(item.get("account") or "").strip(),
                     "source": str(item.get("source") or "auto_401_close").strip(),
+                    "reason_kind": _normalize_401_reason_kind(item.get("reason_kind") or item.get("invalid_401_kind")),
+                    "reason_label": str(item.get("reason_label") or REVIEW_401_REASON_LABELS.get(_normalize_401_reason_kind(item.get("reason_kind") or item.get("invalid_401_kind")), "未分类")).strip(),
+                    "reason_code": str(item.get("reason_code") or item.get("invalid_401_code") or "").strip(),
+                    "reason_message": str(item.get("reason_message") or item.get("invalid_401_message") or "").strip(),
                     "first_seen_at": _i(item.get("first_seen_at"), _now_ts(), 0, 10 ** 10),
                     "last_seen_at": _i(item.get("last_seen_at"), _now_ts(), 0, 10 ** 10),
                     "last_status_code": _i(item.get("last_status_code"), 0, 0, 999),
@@ -256,6 +273,7 @@ def _upsert_review_401_entries(path, entries):
                 name = str(item.get("name") or "").strip()
                 key = str(item.get("key") or f"{panel_id}::{name}").strip() or f"{panel_id}::{name}"
                 prev = by_key.get(key) or {}
+                reason_kind = _normalize_401_reason_kind(item.get("reason_kind") or prev.get("reason_kind"))
                 by_key[key] = {
                     "key": key,
                     "panel_id": panel_id,
@@ -263,6 +281,10 @@ def _upsert_review_401_entries(path, entries):
                     "name": name,
                     "account": str(item.get("account") or prev.get("account") or "").strip(),
                     "source": str(item.get("source") or prev.get("source") or "auto_401_close").strip(),
+                    "reason_kind": reason_kind,
+                    "reason_label": str(item.get("reason_label") or prev.get("reason_label") or REVIEW_401_REASON_LABELS.get(reason_kind, "未分类")).strip(),
+                    "reason_code": str(item.get("reason_code") or prev.get("reason_code") or "").strip(),
+                    "reason_message": str(item.get("reason_message") or prev.get("reason_message") or "").strip(),
                     "first_seen_at": _i(prev.get("first_seen_at"), now_ts, 0, 10 ** 10) or now_ts,
                     "last_seen_at": _i(item.get("last_seen_at"), now_ts, 0, 10 ** 10) or now_ts,
                     "last_status_code": _i(item.get("last_status_code"), _i(prev.get("last_status_code"), 0, 0, 999), 0, 999),
@@ -282,6 +304,7 @@ def _empty_delete_bucket(panel_id="", panel_name=""):
         "last_7d": 0,
         "total": 0,
         "review_count": 0,
+        "review_by_reason": {key: 0 for key in REVIEW_401_REASON_LABELS},
         "by_source": {key: 0 for key in DELETE_SOURCE_LABELS},
         "last_event": None,
     }
@@ -348,6 +371,14 @@ def _merge_review_bucket(bucket, item, now_ts):
     if source not in by_source:
         by_source[source] = 0
     by_source[source] += 1
+    review_by_reason = bucket.get("review_by_reason")
+    if not isinstance(review_by_reason, dict):
+        review_by_reason = {key: 0 for key in REVIEW_401_REASON_LABELS}
+        bucket["review_by_reason"] = review_by_reason
+    reason_kind = _normalize_401_reason_kind(item.get("reason_kind"))
+    if reason_kind not in review_by_reason:
+        review_by_reason[reason_kind] = 0
+    review_by_reason[reason_kind] += 1
 
 
 def _collect_delete_stats(path, panel_defs=None):
@@ -573,6 +604,10 @@ class PanelState:
                     "name": name,
                     "account": str(row.get("account") or "").strip(),
                     "source": str(source or "auto_401_close").strip(),
+                    "reason_kind": _normalize_401_reason_kind(row.get("invalid_401_kind")),
+                    "reason_label": str(row.get("invalid_401_label") or REVIEW_401_REASON_LABELS.get(_normalize_401_reason_kind(row.get("invalid_401_kind")), "未分类")).strip(),
+                    "reason_code": str(row.get("invalid_401_code") or "").strip(),
+                    "reason_message": str(row.get("invalid_401_message") or "").strip(),
                     "last_seen_at": now_ts,
                     "last_status_code": int(status_code or 401),
                     "disabled": bool(row.get("disabled", True)),
@@ -831,6 +866,7 @@ class PanelState:
         mgmt_headers = self.ns["mgmt_headers"]
         safe_json_text = self.ns["safe_json_text"]
         build_probe_payload = self.ns["build_probe_payload"]
+        classify_401_response = self.ns["classify_401_response"]
         extract_chatgpt_account_id = self.ns["extract_chatgpt_account_id"]
         get_item_type = self.ns["get_item_type"]
 
@@ -850,7 +886,9 @@ class PanelState:
             name = item.get("name") or item.get("id")
             result = {"name": name, "account": item.get("account") or item.get("email") or "",
                       "auth_index": auth_index, "provider": item.get("provider"),
-                      "type": get_item_type(item), "status_code": None, "invalid_401": False, "error": None}
+                      "type": get_item_type(item), "status_code": None, "invalid_401": False,
+                      "invalid_401_kind": "", "invalid_401_label": "", "invalid_401_code": "",
+                      "invalid_401_message": "", "error": None}
             if not auth_index:
                 result["error"] = "missing auth_index"
                 self._progress_tick(name, False, "missing auth_index")
@@ -872,6 +910,12 @@ class PanelState:
                             if sc == 401 and attempt < retries:
                                 continue
                             result["invalid_401"] = (sc == 401)
+                            if result["invalid_401"]:
+                                reason = classify_401_response(data)
+                                result["invalid_401_kind"] = str(reason.get("kind") or "")
+                                result["invalid_401_label"] = str(reason.get("label") or "")
+                                result["invalid_401_code"] = str(reason.get("code") or "")
+                                result["invalid_401_message"] = str(reason.get("message") or "")
                             result["error"] = None if sc is not None else "missing status_code"
                             if result["invalid_401"]:
                                 self._progress_inc_extra("invalid_401")
@@ -1166,7 +1210,9 @@ class PanelState:
                 rows.append({"name": a.get("name") or "", "account": a.get("account") or "", "status_key": k,
                               "status": self._bucket_text(k), "usage": self._usage(a),
                               "error": (a.get("check_error") or "")[:240],
-                              "disabled": bool(a.get("disabled")), "standby": bool(a.get("standby"))})
+                              "disabled": bool(a.get("disabled")), "standby": bool(a.get("standby")),
+                              "invalid_401_kind": str(a.get("invalid_401_kind") or ""),
+                              "invalid_401_label": str(a.get("invalid_401_label") or "")})
             cfg = self._runtime(False)
             pub = {"base_url": cfg["base"], "token": cfg["token"], "target_type": cfg["target_type"],
                    "provider": cfg["provider"], "workers": cfg["workers"], "quota_workers": cfg["quota_workers"],
@@ -1210,6 +1256,10 @@ class PanelState:
                                 "stream_error_active": self.ns["_is_stream_error_active"](st, raw.get("status_message") or ""),
                                 "standby": n in self.standby,
                                 "invalid_401": bool(o.get("invalid_401")), "invalid_quota": bool(o.get("invalid_quota")),
+                                "invalid_401_kind": str(o.get("invalid_401_kind") or ""),
+                                "invalid_401_label": str(o.get("invalid_401_label") or ""),
+                                "invalid_401_code": str(o.get("invalid_401_code") or ""),
+                                "invalid_401_message": str(o.get("invalid_401_message") or ""),
                                 "used_percent": o.get("used_percent"), "primary_used_percent": o.get("primary_used_percent"),
                                 "individual_used_percent": o.get("individual_used_percent"), "reset_at": o.get("reset_at"),
                                 "quota_source": o.get("quota_source"), "check_error": o.get("check_error") or "", "raw": raw})
@@ -1362,7 +1412,15 @@ class PanelState:
                     continue
                 sc = r.get("status_code")
                 a["invalid_401"] = bool(r.get("invalid_401"))
-                a["check_error"] = r.get("error") or ""
+                a["invalid_401_kind"] = str(r.get("invalid_401_kind") or "")
+                a["invalid_401_label"] = str(r.get("invalid_401_label") or "")
+                a["invalid_401_code"] = str(r.get("invalid_401_code") or "")
+                a["invalid_401_message"] = str(r.get("invalid_401_message") or "")
+                if a["invalid_401"]:
+                    detail = a["invalid_401_message"] or a["invalid_401_code"]
+                    a["check_error"] = f"{a['invalid_401_label']}: {detail}" if detail else (a["invalid_401_label"] or "401无效")
+                else:
+                    a["check_error"] = r.get("error") or ""
                 if sc == 200:
                     a["status"] = "active"
                 elif sc in (401, 429, 403, 500):
@@ -1898,6 +1956,10 @@ class PanelState:
                                 "stream_error_active": self.ns["_is_stream_error_active"](st, raw.get("status_message") or ""),
                                 "standby": n in self.standby,
                                 "invalid_401": bool(o.get("invalid_401")), "invalid_quota": bool(o.get("invalid_quota")),
+                                "invalid_401_kind": str(o.get("invalid_401_kind") or ""),
+                                "invalid_401_label": str(o.get("invalid_401_label") or ""),
+                                "invalid_401_code": str(o.get("invalid_401_code") or ""),
+                                "invalid_401_message": str(o.get("invalid_401_message") or ""),
                                 "used_percent": o.get("used_percent"), "primary_used_percent": o.get("primary_used_percent"),
                                 "individual_used_percent": o.get("individual_used_percent"), "reset_at": o.get("reset_at"),
                                 "quota_source": o.get("quota_source"), "check_error": o.get("check_error") or "", "raw": raw})
@@ -3208,7 +3270,7 @@ const IDS=["base_url","token","target_type","provider","workers","quota_workers"
 const NUM=new Set(["workers","quota_workers","delete_workers","close_workers","enable_workers","timeout","retries","weekly_quota_threshold","primary_quota_threshold","auto_check_interval_minutes","auto_keep_active_count"]);
 const SEL=new Set();let ROWS=[];let SUM={total:0,active:0,unknown:0,closed:0,standby:0,invalid_401:0,invalid_quota:0,panels:0};let FULL_CONFIG={};let ACTIVE_PANEL_ID="";let AUTO_STATE={};
 let PANEL_SWITCH_REQ=0;
-let DELETE_STATS={tracking_started_at:0,global:{last_24h:0,last_7d:0,total:0,review_count:0,by_source:{manual_delete:0,auto_401_delete:0,auto_401_close:0,auto_quota_delete:0},last_event:null},panels:{},recent_events:[],recent_review_entries:[]};
+let DELETE_STATS={tracking_started_at:0,global:{last_24h:0,last_7d:0,total:0,review_count:0,review_by_reason:{credential_issue:0,deactivated:0,other_401:0,unknown:0},by_source:{manual_delete:0,auto_401_delete:0,auto_401_close:0,auto_quota_delete:0},last_event:null},panels:{},recent_events:[],recent_review_entries:[]};
 let QUOTA_STATS={updated_at:0,global:{invalid_quota:0,pending_recovery:0,reset_known:0,due_now:0,standby_quota:0,next_reset_at:0,next_recovery_at:0,auto_recover_enabled:false},panels:{}};
 let AUTO_SCHEDULE={running:false,panels:{}};
 let DELETE_STATS_RENDER_KEY="";
@@ -3261,13 +3323,14 @@ function frows(){const kw=(document.getElementById("keyword").value||"").trim().
 function statusBadge(r){const key=String(r&&r.status_key||"unknown");const label=String(r&&r.status||"未知");return`<span class="status-chip status-${esc(key)}">${esc(label)}</span>`}
 function renderHero(auto=AUTO_STATE){const grid=document.getElementById("heroGrid");if(!grid)return;const panel=currentPanel();const rows=currentPanelRows();const summary={total:rows.length,active:rows.filter(r=>r.status_key==="active").length,closed:rows.filter(r=>r.status_key==="closed").length,standby:rows.filter(r=>r.status_key==="standby").length,invalid:rows.filter(r=>r.status_key==="invalid_401"||r.status_key==="invalid_quota").length};const scope=panel?panel.name:"全部面板";const cards=[{label:"当前工作区",value:scope,sub:`${panel?"手动操作只作用这个面板":"当前为全局视角"}`},{label:"活跃账号",value:String(summary.active),sub:`总量 ${summary.total} · 关闭 ${summary.closed}`},{label:"风险账号",value:String(summary.invalid),sub:`401/额度异常待处理${summary.standby?` · 备用 ${summary.standby}`:""}`},{label:"自动巡检",value:(auto&&auto.running)?"运行中":"已停止",sub:(auto&&auto.status)||"未启动"}];grid.innerHTML=cards.map(card=>`<div class="hero-card"><div class="hero-label">${esc(card.label)}</div><div class="hero-value">${esc(card.value)}</div><div class="hero-sub">${esc(card.sub)}</div></div>`).join("")}
 function draw(){const rows=frows();const tb=document.getElementById("rowsBody");if(!rows.length){tb.innerHTML='<tr><td colspan="5">无数据</td></tr>'}else{tb.innerHTML=rows.map(r=>`<tr class="${SEL.has(r.row_key)?"sel":""}" data-key="${esc(r.row_key)}"><td><input type="checkbox" data-key="${esc(r.row_key)}" ${SEL.has(r.row_key)?"checked":""}></td><td title="${esc(r.account||r.name||"-")}">${esc(r.name||r.account||"-")}</td><td>${statusBadge(r)}</td><td title="${esc(r.usage||"")}">${esc(r.usage||"")}</td><td title="${esc(r.error||"")}">${esc(r.error||"")}</td></tr>`).join("")}const panel=currentPanel();const panelRows=currentPanelRows();document.getElementById("footLeft").textContent=panel?`当前面板 ${panel.name}，显示 ${rows.length} / ${panelRows.length} 个账号`:`显示 ${rows.length} / ${SUM.total||0} 个账号`}
-function emptyDeleteBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,last_24h:0,last_7d:0,total:0,review_count:0,by_source:{manual_delete:0,auto_401_delete:0,auto_401_close:0,auto_quota_delete:0},last_event:null}}
+function emptyDeleteBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,last_24h:0,last_7d:0,total:0,review_count:0,review_by_reason:{credential_issue:0,deactivated:0,other_401:0,unknown:0},by_source:{manual_delete:0,auto_401_delete:0,auto_401_close:0,auto_quota_delete:0},last_event:null}}
+function reviewReasonLabel(kind){return({credential_issue:"凭证失效",deactivated:"账号停用",other_401:"其他401",unknown:"未分类"}[String(kind||"")]||"未分类")}
 function emptyQuotaBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,invalid_quota:0,pending_recovery:0,reset_known:0,due_now:0,standby_quota:0,next_reset_at:0,next_recovery_at:0,auto_recover_enabled:false}}
 function formatTs(ts){const n=Number(ts||0);if(!n)return"暂无";const d=new Date(n*1000);if(Number.isNaN(d.getTime()))return"暂无";const p=v=>String(v).padStart(2,"0");return`${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`}
 function deleteSourceLabel(src){return({manual_delete:"手动删除",auto_401_delete:"自动401删除",auto_401_close:"自动401停用",auto_quota_delete:"自动额度删除"}[String(src||"")]||String(src||"未知来源"))}
 function activeDeleteBucket(){const panel=currentPanel();if(!panel)return DELETE_STATS.global||emptyDeleteBucket();const panels=(DELETE_STATS&&DELETE_STATS.panels)||{};return panels[panel.id]||emptyDeleteBucket(panel.id,panel.name)}
 function activeQuotaBucket(){const panel=currentPanel();if(!panel)return QUOTA_STATS.global||emptyQuotaBucket();const panels=(QUOTA_STATS&&QUOTA_STATS.panels)||{};return panels[panel.id]||emptyQuotaBucket(panel.id,panel.name)}
-function renderDeleteStats(force=false){const grid=document.getElementById("deleteStatsGrid");const line=document.getElementById("deleteStatsLine");const recentEl=document.getElementById("deleteStatsRecent");if(!grid||!line||!recentEl)return;const panel=currentPanel();const bucket=activeDeleteBucket();const bySource=bucket.by_source||{};const last=bucket.last_event||null;const reviewCount=Number(bucket.review_count||0);const scope=panel?`当前面板 ${panel.name}`:"全部面板";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,recent:(DELETE_STATS&&DELETE_STATS.recent_events)||[],review:(DELETE_STATS&&DELETE_STATS.recent_review_entries)||[]});if(!force&&key===DELETE_STATS_RENDER_KEY)return;DELETE_STATS_RENDER_KEY=key;const cards=[{label:"近24小时新增401",value:Number(bucket.last_24h||0),sub:"按唯一账号统计已进入401处理链的新增账号"},{label:"近7天新增401",value:Number(bucket.last_7d||0),sub:`${scope}`},{label:"401核查名单",value:reviewCount,sub:`待人工复核的唯一账号 · 自动停用 ${Number(bySource.auto_401_close||0)} · 自动删除 ${Number(bySource.auto_401_delete||0)}`},{label:"最近一次401处理",value:last?`${Number(last.count||0)} 个`:"暂无",sub:last?`${last.panel_name||scope} · ${last.source_label||deleteSourceLabel(last.source)} · ${formatTs(last.ts)}`:"暂无最近401处理记录"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");const started=formatTs(DELETE_STATS&&DELETE_STATS.tracking_started_at);line.textContent=`${scope} · 停用核查按唯一账号统计，自动删除按历史处理次数统计。统计开始于 ${started}`;const review=Array.isArray(DELETE_STATS&&DELETE_STATS.recent_review_entries)?DELETE_STATS.recent_review_entries:[];recentEl.textContent=review.length?`最近加入核查名单: ${review.slice(0,3).map(item=>`${formatTs(item.last_seen_at)} ${item.panel_name||item.panel_id||"-"} ${item.account||item.name}`).join(" | ")}`:"暂无401核查名单记录。"}
+function renderDeleteStats(force=false){const grid=document.getElementById("deleteStatsGrid");const line=document.getElementById("deleteStatsLine");const recentEl=document.getElementById("deleteStatsRecent");if(!grid||!line||!recentEl)return;const panel=currentPanel();const bucket=activeDeleteBucket();const bySource=bucket.by_source||{};const byReason=bucket.review_by_reason||{};const last=bucket.last_event||null;const reviewCount=Number(bucket.review_count||0);const scope=panel?`当前面板 ${panel.name}`:"全部面板";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,recent:(DELETE_STATS&&DELETE_STATS.recent_events)||[],review:(DELETE_STATS&&DELETE_STATS.recent_review_entries)||[]});if(!force&&key===DELETE_STATS_RENDER_KEY)return;DELETE_STATS_RENDER_KEY=key;const cards=[{label:"近24小时新增401",value:Number(bucket.last_24h||0),sub:"按唯一账号统计已进入401处理链的新增账号"},{label:"近7天新增401",value:Number(bucket.last_7d||0),sub:`${scope}`},{label:"401核查名单",value:reviewCount,sub:`凭证失效 ${Number(byReason.credential_issue||0)} · 账号停用 ${Number(byReason.deactivated||0)} · 未分类 ${Number(byReason.unknown||0)+Number(byReason.other_401||0)}`},{label:"最近一次401处理",value:last?`${Number(last.count||0)} 个`:"暂无",sub:last?`${last.panel_name||scope} · ${last.source_label||deleteSourceLabel(last.source)} · ${formatTs(last.ts)}`:"暂无最近401处理记录"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");const started=formatTs(DELETE_STATS&&DELETE_STATS.tracking_started_at);line.textContent=`${scope} · 停用核查按唯一账号统计，并按“凭证失效 / 账号停用 / 未分类”分开维护；历史自动删除 ${Number(bySource.auto_401_delete||0)} 条暂不细分。统计开始于 ${started}`;const review=Array.isArray(DELETE_STATS&&DELETE_STATS.recent_review_entries)?DELETE_STATS.recent_review_entries:[];recentEl.textContent=review.length?`最近加入核查名单: ${review.slice(0,3).map(item=>`${formatTs(item.last_seen_at)} ${item.panel_name||item.panel_id||"-"} ${reviewReasonLabel(item.reason_kind)} ${item.account||item.name}`).join(" | ")}`:"暂无401核查名单记录。"}
 function renderQuotaStats(force=false){const grid=document.getElementById("quotaStatsGrid");const line=document.getElementById("quotaStatsLine");if(!grid||!line)return;const panel=currentPanel();const bucket=activeQuotaBucket();const scope=panel?`当前面板 ${panel.name}`:"全部面板";const key=JSON.stringify({scope:panel?panel.id:"all",bucket});if(!force&&key===QUOTA_STATS_RENDER_KEY)return;QUOTA_STATS_RENDER_KEY=key;const cards=[{label:"当前额度耗尽",value:Number(bucket.invalid_quota||0),sub:`${scope}`},{label:"已关闭待恢复",value:Number(bucket.pending_recovery||0),sub:`已记录重置时间 ${Number(bucket.reset_known||0)}`},{label:"到点待检查",value:Number(bucket.due_now||0),sub:bucket.auto_recover_enabled?"自动恢复已开启":"自动恢复未开启"},{label:"下次恢复检查",value:(bucket.next_recovery_at?formatTs(bucket.next_recovery_at):"暂无"),sub:`最近额度重置 ${bucket.next_reset_at?formatTs(bucket.next_reset_at):"暂无"} · 备用池额度耗尽 ${Number(bucket.standby_quota||0)}`}] ;grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");line.textContent=`${scope} · 这里只统计当前仍处于额度耗尽状态的账号；自动巡检等待阶段不会每秒对账号做401检测。`}
 function head(auto=AUTO_STATE,force=false){const panel=currentPanel();const panelRows=currentPanelRows();const panelSummary={total:panelRows.length,invalid_401:panelRows.filter(r=>r.status_key==="invalid_401").length,invalid_quota:panelRows.filter(r=>r.status_key==="invalid_quota").length,active:panelRows.filter(r=>r.status_key==="active").length,unknown:panelRows.filter(r=>r.status_key==="unknown").length,closed:panelRows.filter(r=>r.status_key==="closed").length,standby:panelRows.filter(r=>r.status_key==="standby").length};document.getElementById("summaryLine").textContent=panel?`当前工作区 ${panel.name} · 活跃 ${panelSummary.active||0} · 关闭 ${panelSummary.closed||0} · 异常 ${((panelSummary.invalid_401||0)+(panelSummary.invalid_quota||0))||0} · 全部面板 ${SUM.panels||0}`:`全部面板视图 · 活跃 ${SUM.active||0} · 关闭 ${SUM.closed||0} · 异常 ${((SUM.invalid_401||0)+(SUM.invalid_quota||0))||0}`;document.getElementById("autoLine").textContent=`自动巡检状态: ${(auto&&auto.status)||"未启动"} (${auto&&auto.running?"运行中":"停止"})`;renderHero(auto);renderDeleteStats(force);renderQuotaStats(force)}
 function sync(s){if(!s)return;wcfg(s.config||{});ROWS=Array.isArray(s.rows)?s.rows:[];SUM=s.summary||SUM;AUTO_STATE=s.auto||{};AUTO_SCHEDULE=s.auto_schedule||AUTO_SCHEDULE;DELETE_STATS=s.deletion_stats||DELETE_STATS;QUOTA_STATS=s.quota_stats||QUOTA_STATS;const ns=new Set(ROWS.map(x=>x.row_key));for(const n of Array.from(SEL)){if(!ns.has(n))SEL.delete(n)}head(AUTO_STATE,true);draw()}
