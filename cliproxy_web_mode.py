@@ -9,6 +9,7 @@ import threading
 import time
 import webbrowser
 from datetime import datetime
+from urllib.parse import parse_qs, urlsplit
 
 
 def _b(v):
@@ -471,6 +472,41 @@ def _collect_401_stats(history_path, review_path, panel_defs=None):
         "recent_events": recent_events[:5],
         "recent_review_entries": review_entries[:8],
     }
+
+
+def _collect_401_review_entries(review_path, panel_defs=None, panel_id="", reason_kind=""):
+    panel_defs = panel_defs or {}
+    target_panel_id = str(panel_id or "").strip()
+    target_reason_kind = _normalize_401_reason_kind(reason_kind) if str(reason_kind or "").strip() else ""
+    with REVIEW_401_LOCK:
+        review = _read_review_401_unlocked(review_path)
+    entries = []
+    for item in review.get("entries") or []:
+        current_panel_id = str(item.get("panel_id") or "").strip()
+        if target_panel_id and current_panel_id != target_panel_id:
+            continue
+        current_reason_kind = _normalize_401_reason_kind(item.get("reason_kind"))
+        if target_reason_kind and current_reason_kind != target_reason_kind:
+            continue
+        panel_name = str(item.get("panel_name") or ((panel_defs.get(current_panel_id) or {}).get("name")) or current_panel_id).strip()
+        entries.append({
+            "key": str(item.get("key") or "").strip(),
+            "panel_id": current_panel_id,
+            "panel_name": panel_name,
+            "name": str(item.get("name") or "").strip(),
+            "account": str(item.get("account") or "").strip(),
+            "source": str(item.get("source") or "auto_401_close").strip(),
+            "reason_kind": current_reason_kind,
+            "reason_label": str(item.get("reason_label") or REVIEW_401_REASON_LABELS.get(current_reason_kind, "未分类")).strip(),
+            "reason_code": str(item.get("reason_code") or "").strip(),
+            "reason_message": str(item.get("reason_message") or "").strip(),
+            "first_seen_at": _i(item.get("first_seen_at"), 0, 0, 10 ** 10),
+            "last_seen_at": _i(item.get("last_seen_at"), 0, 0, 10 ** 10),
+            "last_status_code": _i(item.get("last_status_code"), 0, 0, 999),
+            "disabled": bool(item.get("disabled", True)),
+        })
+    entries.sort(key=lambda x: (int(x.get("last_seen_at") or 0), str(x.get("key") or "")), reverse=True)
+    return entries
 
 
 def _empty_quota_bucket(panel_id="", panel_name=""):
@@ -2573,6 +2609,38 @@ class WebState:
             panel_defs = {str(pid): dict(panel or {}) for pid, panel in self.panel_defs.items()}
         return _collect_401_stats(self.delete_history_path, _review_401_path(self.config_path), panel_defs=panel_defs)
 
+    def review_401_entries(self, panel_id=None, reason_kind=None):
+        with self.lock:
+            panel_defs = {str(pid): dict(panel or {}) for pid, panel in self.panel_defs.items()}
+        return _collect_401_review_entries(
+            _review_401_path(self.config_path),
+            panel_defs=panel_defs,
+            panel_id=panel_id or "",
+            reason_kind=reason_kind or "",
+        )
+
+    def review_401_export_payload(self, panel_id=None, reason_kind=None):
+        with self.lock:
+            panel_defs = {str(pid): dict(panel or {}) for pid, panel in self.panel_defs.items()}
+        target_panel_id = str(panel_id or "").strip()
+        target_reason_kind = _normalize_401_reason_kind(reason_kind) if str(reason_kind or "").strip() else ""
+        panel = panel_defs.get(target_panel_id) or {}
+        entries = _collect_401_review_entries(
+            _review_401_path(self.config_path),
+            panel_defs=panel_defs,
+            panel_id=target_panel_id,
+            reason_kind=target_reason_kind,
+        )
+        return {
+            "exported_at": _now_ts(),
+            "panel_id": target_panel_id,
+            "panel_name": str(panel.get("name") or target_panel_id or "全部面板").strip(),
+            "reason_kind": target_reason_kind,
+            "reason_label": REVIEW_401_REASON_LABELS.get(target_reason_kind, "全部401核查"),
+            "count": len(entries),
+            "entries": entries,
+        }
+
     def quota_stats_snapshot(self, now_ts=None):
         now_ts = float(now_ts or time.time())
         panel_states = []
@@ -3211,7 +3279,7 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:10px 8px;overflow:hidden;text-o
 <div class="s2" style="display:flex;gap:8px"><button class="btn" id="btnAutoStart">启动自动巡检</button><button class="btn" id="btnAutoStop">停止</button></div>
 </div><div class="note" id="autoLine">自动巡检状态: 未启动</div></div>
 </div>
-<div class="section"><div class="title">401统计</div>
+<div class="section"><div class="title-row"><div class="title">401统计</div><div class="title-actions"><button class="btn soft" id="btnExportCredentialIssue">导出凭证过期</button><button class="btn soft" id="btnExportDeactivated">导出 deactive 名单</button></div></div>
 <div class="delete-stats" id="deleteStatsGrid"></div>
 <div class="note" id="deleteStatsLine">统计加载中...</div>
 <div class="note" id="deleteStatsRecent" style="margin-top:6px"></div>
@@ -3330,7 +3398,9 @@ function formatTs(ts){const n=Number(ts||0);if(!n)return"暂无";const d=new Dat
 function deleteSourceLabel(src){return({manual_delete:"手动删除",auto_401_delete:"自动401删除",auto_401_close:"自动401停用",auto_quota_delete:"自动额度删除"}[String(src||"")]||String(src||"未知来源"))}
 function activeDeleteBucket(){const panel=currentPanel();if(!panel)return DELETE_STATS.global||emptyDeleteBucket();const panels=(DELETE_STATS&&DELETE_STATS.panels)||{};return panels[panel.id]||emptyDeleteBucket(panel.id,panel.name)}
 function activeQuotaBucket(){const panel=currentPanel();if(!panel)return QUOTA_STATS.global||emptyQuotaBucket();const panels=(QUOTA_STATS&&QUOTA_STATS.panels)||{};return panels[panel.id]||emptyQuotaBucket(panel.id,panel.name)}
-function renderDeleteStats(force=false){const grid=document.getElementById("deleteStatsGrid");const line=document.getElementById("deleteStatsLine");const recentEl=document.getElementById("deleteStatsRecent");if(!grid||!line||!recentEl)return;const panel=currentPanel();const bucket=activeDeleteBucket();const bySource=bucket.by_source||{};const byReason=bucket.review_by_reason||{};const last=bucket.last_event||null;const reviewCount=Number(bucket.review_count||0);const scope=panel?`当前面板 ${panel.name}`:"全部面板";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,recent:(DELETE_STATS&&DELETE_STATS.recent_events)||[],review:(DELETE_STATS&&DELETE_STATS.recent_review_entries)||[]});if(!force&&key===DELETE_STATS_RENDER_KEY)return;DELETE_STATS_RENDER_KEY=key;const cards=[{label:"近24小时新增401",value:Number(bucket.last_24h||0),sub:"按唯一账号统计已进入401处理链的新增账号"},{label:"近7天新增401",value:Number(bucket.last_7d||0),sub:`${scope}`},{label:"401核查名单",value:reviewCount,sub:`凭证失效 ${Number(byReason.credential_issue||0)} · 账号停用 ${Number(byReason.deactivated||0)} · 未分类 ${Number(byReason.unknown||0)+Number(byReason.other_401||0)}`},{label:"最近一次401处理",value:last?`${Number(last.count||0)} 个`:"暂无",sub:last?`${last.panel_name||scope} · ${last.source_label||deleteSourceLabel(last.source)} · ${formatTs(last.ts)}`:"暂无最近401处理记录"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");const started=formatTs(DELETE_STATS&&DELETE_STATS.tracking_started_at);line.textContent=`${scope} · 停用核查按唯一账号统计，并按“凭证失效 / 账号停用 / 未分类”分开维护；历史自动删除 ${Number(bySource.auto_401_delete||0)} 条暂不细分。统计开始于 ${started}`;const review=Array.isArray(DELETE_STATS&&DELETE_STATS.recent_review_entries)?DELETE_STATS.recent_review_entries:[];recentEl.textContent=review.length?`最近加入核查名单: ${review.slice(0,3).map(item=>`${formatTs(item.last_seen_at)} ${item.panel_name||item.panel_id||"-"} ${reviewReasonLabel(item.reason_kind)} ${item.account||item.name}`).join(" | ")}`:"暂无401核查名单记录。"}
+function export401FilenameFromHeader(resp, fallback){const cd=resp.headers.get("Content-Disposition")||"";const m=cd.match(/filename=\"?([^\";]+)\"?/i);return m&&m[1]?m[1]:fallback}
+async function export401Review(reasonKind){const panel=currentPanel();const scope=panel?`当前工作区 ${panel.name}`:"全部面板";const bucket=activeDeleteBucket();const byReason=bucket.review_by_reason||{};const count=Number(byReason[reasonKind]||0);const reasonLabel=reviewReasonLabel(reasonKind);if(count<=0){document.getElementById("actionLine").textContent=`${scope} 当前没有可导出的${reasonLabel}名单`;return}try{document.getElementById("actionLine").textContent=`正在导出 ${scope} ${reasonLabel} 名单...`;const params=new URLSearchParams();params.set("reason_kind",reasonKind);if(panel&&panel.id)params.set("panel_id",panel.id);const resp=await fetch(`/api/review-401-export?${params.toString()}`,{credentials:"same-origin"});if(resp.status===401){showLogin("未登录或会话已过期，请重新登录。");return}if(!resp.ok){let text="";try{text=await resp.text()}catch(_){}throw new Error(text||`HTTP ${resp.status}`)}const blob=await resp.blob();const href=URL.createObjectURL(blob);const a=document.createElement("a");a.href=href;a.download=export401FilenameFromHeader(resp,`${reasonKind}-review-401.json`);document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),1000);document.getElementById("actionLine").textContent=`已导出 ${scope} ${reasonLabel} 名单，共 ${count} 条`}catch(e){document.getElementById("actionLine").textContent=`导出失败: ${e.message}`}}
+function renderDeleteStats(force=false){const grid=document.getElementById("deleteStatsGrid");const line=document.getElementById("deleteStatsLine");const recentEl=document.getElementById("deleteStatsRecent");if(!grid||!line||!recentEl)return;const panel=currentPanel();const bucket=activeDeleteBucket();const bySource=bucket.by_source||{};const byReason=bucket.review_by_reason||{};const last=bucket.last_event||null;const reviewCount=Number(bucket.review_count||0);const unknownCount=Number(byReason.unknown||0)+Number(byReason.other_401||0);const scope=panel?`当前面板 ${panel.name}`:"全部面板";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,recent:(DELETE_STATS&&DELETE_STATS.recent_events)||[],review:(DELETE_STATS&&DELETE_STATS.recent_review_entries)||[]});if(!force&&key===DELETE_STATS_RENDER_KEY)return;DELETE_STATS_RENDER_KEY=key;const cards=[{label:"近24小时新增401",value:Number(bucket.last_24h||0),sub:"按唯一账号统计已进入401处理链的新增账号"},{label:"近7天新增401",value:Number(bucket.last_7d||0),sub:`${scope}`},{label:"凭证过期",value:Number(byReason.credential_issue||0),sub:"可直接导出名单，用于回原账号补新凭证"},{label:"deactive 账号",value:Number(byReason.deactivated||0),sub:"账号被停用或失活，单独维护核查列表"},{label:"未分类401",value:unknownCount,sub:"暂未命中特征码的401，继续保留人工复核"},{label:"最近一次401处理",value:last?`${Number(last.count||0)} 个`:"暂无",sub:last?`${last.panel_name||scope} · ${last.source_label||deleteSourceLabel(last.source)} · ${formatTs(last.ts)}`:"暂无最近401处理记录"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");const started=formatTs(DELETE_STATS&&DELETE_STATS.tracking_started_at);line.textContent=`${scope} · 当前核查名单总数 ${reviewCount}；导出按钮默认按当前工作区作用域导出。历史自动删除 ${Number(bySource.auto_401_delete||0)} 条暂不细分。统计开始于 ${started}`;const review=Array.isArray(DELETE_STATS&&DELETE_STATS.recent_review_entries)?DELETE_STATS.recent_review_entries:[];recentEl.textContent=review.length?`最近加入核查名单: ${review.slice(0,3).map(item=>`${formatTs(item.last_seen_at)} ${item.panel_name||item.panel_id||"-"} ${reviewReasonLabel(item.reason_kind)} ${item.account||item.name}`).join(" | ")}`:"暂无401核查名单记录。"}
 function renderQuotaStats(force=false){const grid=document.getElementById("quotaStatsGrid");const line=document.getElementById("quotaStatsLine");if(!grid||!line)return;const panel=currentPanel();const bucket=activeQuotaBucket();const scope=panel?`当前面板 ${panel.name}`:"全部面板";const key=JSON.stringify({scope:panel?panel.id:"all",bucket});if(!force&&key===QUOTA_STATS_RENDER_KEY)return;QUOTA_STATS_RENDER_KEY=key;const cards=[{label:"当前额度耗尽",value:Number(bucket.invalid_quota||0),sub:`${scope}`},{label:"已关闭待恢复",value:Number(bucket.pending_recovery||0),sub:`已记录重置时间 ${Number(bucket.reset_known||0)}`},{label:"到点待检查",value:Number(bucket.due_now||0),sub:bucket.auto_recover_enabled?"自动恢复已开启":"自动恢复未开启"},{label:"下次恢复检查",value:(bucket.next_recovery_at?formatTs(bucket.next_recovery_at):"暂无"),sub:`最近额度重置 ${bucket.next_reset_at?formatTs(bucket.next_reset_at):"暂无"} · 备用池额度耗尽 ${Number(bucket.standby_quota||0)}`}] ;grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");line.textContent=`${scope} · 这里只统计当前仍处于额度耗尽状态的账号；自动巡检等待阶段不会每秒对账号做401检测。`}
 function head(auto=AUTO_STATE,force=false){const panel=currentPanel();const panelRows=currentPanelRows();const panelSummary={total:panelRows.length,invalid_401:panelRows.filter(r=>r.status_key==="invalid_401").length,invalid_quota:panelRows.filter(r=>r.status_key==="invalid_quota").length,active:panelRows.filter(r=>r.status_key==="active").length,unknown:panelRows.filter(r=>r.status_key==="unknown").length,closed:panelRows.filter(r=>r.status_key==="closed").length,standby:panelRows.filter(r=>r.status_key==="standby").length};document.getElementById("summaryLine").textContent=panel?`当前工作区 ${panel.name} · 活跃 ${panelSummary.active||0} · 关闭 ${panelSummary.closed||0} · 异常 ${((panelSummary.invalid_401||0)+(panelSummary.invalid_quota||0))||0} · 全部面板 ${SUM.panels||0}`:`全部面板视图 · 活跃 ${SUM.active||0} · 关闭 ${SUM.closed||0} · 异常 ${((SUM.invalid_401||0)+(SUM.invalid_quota||0))||0}`;document.getElementById("autoLine").textContent=`自动巡检状态: ${(auto&&auto.status)||"未启动"} (${auto&&auto.running?"运行中":"停止"})`;renderHero(auto);renderDeleteStats(force);renderQuotaStats(force)}
 function sync(s){if(!s)return;wcfg(s.config||{});ROWS=Array.isArray(s.rows)?s.rows:[];SUM=s.summary||SUM;AUTO_STATE=s.auto||{};AUTO_SCHEDULE=s.auto_schedule||AUTO_SCHEDULE;DELETE_STATS=s.deletion_stats||DELETE_STATS;QUOTA_STATS=s.quota_stats||QUOTA_STATS;const ns=new Set(ROWS.map(x=>x.row_key));for(const n of Array.from(SEL)){if(!ns.has(n))SEL.delete(n)}head(AUTO_STATE,true);draw()}
@@ -3456,6 +3526,8 @@ document.getElementById("btnPanelEditorSave").onclick=async()=>{await savePanelE
 document.getElementById("panelEditorMask").onclick=e=>{if(e.target.id==="panelEditorMask")closePanelEditor()};
 document.getElementById("btnToggleSettings").onclick=()=>{SETTINGS_COLLAPSED=!SETTINGS_COLLAPSED;renderSettingsVisibility()};
 document.getElementById("btnSaveConfig").onclick=async()=>{const panel=currentPanel();await persistConfig(()=>buildAutoSettingsMessage((panel&&panel.id)||""))};
+document.getElementById("btnExportCredentialIssue").onclick=async()=>{await export401Review("credential_issue")};
+document.getElementById("btnExportDeactivated").onclick=async()=>{await export401Review("deactivated")};
 document.getElementById("btnHelp").onclick=()=>document.getElementById("helpMask").style.display="flex";
 document.getElementById("btnHelpClose").onclick=()=>document.getElementById("helpMask").style.display="none";
 document.getElementById("helpMask").onclick=e=>{if(e.target.id==="helpMask")e.target.style.display="none"};
@@ -3570,6 +3642,18 @@ def run_web_mode(host, port, no_browser, ns):
                 self._send(200, WEB_PAGE, ct="text/html; charset=utf-8"); return
             if self.path.startswith("/api/auth/state"):
                 sync_auth_runtime(); self._send(200, auth.auth_state(self.headers)); return
+            if self.path.startswith("/api/review-401-export"):
+                if self._need_auth():
+                    self._send(401, {"ok": False, "error": "unauthorized"}); return
+                parsed = urlsplit(self.path)
+                query = parse_qs(parsed.query)
+                panel_id = str((query.get("panel_id") or [""])[0] or "").strip()
+                reason_kind = str((query.get("reason_kind") or [""])[0] or "").strip()
+                payload = state.review_401_export_payload(panel_id=panel_id or None, reason_kind=reason_kind or None)
+                panel_part = _panel_slug(payload.get("panel_id") or "all-panels") or "all-panels"
+                reason_part = _panel_slug(payload.get("reason_kind") or "all") or "all"
+                filename = f"review-401-{panel_part}-{reason_part}.json"
+                self._send(200, payload, extra_headers=[("Content-Disposition", f"attachment; filename=\"{filename}\"")]); return
             if self.path.startswith("/api/progress"):
                 if self._need_auth():
                     self._send(401, {"ok": False, "error": "unauthorized"}); return
