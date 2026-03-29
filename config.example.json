@@ -34,7 +34,7 @@
   "token": "你的CPA密码",
   "auto_enabled": false,
   "auto_interval_minutes": 30,
-  "auto_action_401": "删除",
+  "auto_action_401": "停用",
   "auto_action_quota": "关闭",
   "auto_keep_active_count": 0,
   "auto_allow_scan_closed": false,

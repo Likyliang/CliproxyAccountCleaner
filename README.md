@@ -29,7 +29,7 @@
 ### 自动巡检
 
 - 按间隔自动执行联合检测
-- 401 账号可自动删除或仅标记
+- 401 账号可自动停用、删除或仅标记
 - 额度耗尽账号可自动关闭、删除或仅标记
 - 支持活跃账号目标数
 - 活跃数不足时优先从备用池补齐，可选继续扫描已关闭账号
@@ -149,7 +149,7 @@ python CliproxyAccountCleaner_cli.py
 CLI 版适合服务器或 SSH 环境，支持：
 
 - 手动检测 401 / 额度 / 联合检测
-- 批量删除问题账号、关闭额度耗尽账号
+- 批量停用 / 删除问题账号、关闭额度耗尽账号
 - 自动巡检独立状态界面
 - 手动长流程按 `Q` 取消
 - 自动巡检状态界面支持 `R` 立即执行、`S` 停止、`M` 返回主菜单
@@ -216,7 +216,7 @@ CLI 版适合服务器或 SSH 环境，支持：
   "weekly_quota_threshold": 99,
   "primary_quota_threshold": 99,
   "auto_interval_minutes": 30,
-  "auto_action_401": "删除",
+  "auto_action_401": "停用",
   "auto_action_quota": "关闭",
   "auto_keep_active_count": 0,
   "auto_allow_scan_closed": false,
@@ -242,7 +242,7 @@ CLI 版适合服务器或 SSH 环境，支持：
 GUI、CLI、Web 共用以下行为：
 
 - `auto_interval_minutes`：自动巡检间隔（分钟）
-- `auto_action_401`：401 账号自动处理方式，支持 `删除` / `仅标记`
+- `auto_action_401`：401 账号自动处理方式，支持 `停用` / `删除` / `仅标记`
 - `auto_action_quota`：额度耗尽账号自动处理方式，支持 `关闭` / `删除` / `仅标记`
 - `auto_keep_active_count`：活跃账号目标数，`<= 0` 视为不限制
 - `auto_allow_scan_closed`：备用池不足时，是否允许从已关闭账号补位
