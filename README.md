@@ -8,7 +8,7 @@
 - 网页模式（默认入口）
 - CLI 交互模式（适合服务器 / 容器 / 远程终端）
 
-同时支持 Docker 部署，并带有网页登录保护。
+同时支持 Docker 部署，并带有网页登录保护与 TOTP 二步验证。
 
 ## 当前能力
 
@@ -36,7 +36,7 @@
 
 ### 运行与部署
 
-- Web 模式登录页与会话管理
+- Web 模式登录页、会话管理与 TOTP 二步验证
 - Web 模式支持通过 `panels` 配置统一监控多个 CPA 面板
 - Docker / Docker Compose 部署
 - 无 `tkinter` 环境下可直接使用 Web 模式
@@ -115,6 +115,7 @@ python CliproxyAccountCleaner.py --no-browser
 - 支持在一个页面里通过标签切换多个 CPA 面板工作区
 - 手动操作默认只作用当前标签对应的面板，自动巡检仍可同时轮询多个面板
 - 可通过 `web_login_username` / `web_login_password` 开启登录保护
+- 可通过 `web_totp_secret` 为网页登录追加验证器动态码
 
 说明：
 
@@ -181,6 +182,7 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `standby_output`
 - `web_login_username`
 - `web_login_password`
+- `web_totp_secret`
 
 示例：
 
@@ -223,7 +225,8 @@ CLI 版适合服务器或 SSH 环境，支持：
   "auto_recover_quota_reset": false,
   "standby_output": "standby_accounts.json",
   "web_login_username": "",
-  "web_login_password": ""
+  "web_login_password": "",
+  "web_totp_secret": ""
 }
 ```
 
@@ -235,7 +238,49 @@ CLI 版适合服务器或 SSH 环境，支持：
 - 多面板模式下，如果面板项没有单独指定 `output` / `quota_output` / `active_quota_output` / `standby_output`，Web 模式会自动按面板 `id` 给这些文件名加后缀，避免互相覆盖
 - `web_login_username` 和 `web_login_password` 都留空时，Web 模式按免登录运行
 - 只填其中一个登录字段时，系统会降级为免登录并给出提示
+- `web_totp_secret` 留空时表示不启用二步验证；填写后，登录时除账号密码外还必须输入 6 位验证器动态码
+- `web_totp_secret` 使用 Base32 共享密钥，兼容 Google Authenticator、Microsoft Authenticator、1Password 等常见 TOTP 应用
 - Web 界面会兼容旧配置，不要求你手动迁移已有文件
+
+## 二步验证配置
+
+如果你已经启用了网页登录账号密码，可以继续通过 `web_totp_secret` 为 Web 登录增加验证器动态码。
+
+启用步骤：
+
+1. 生成一串 Base32 格式的共享密钥，例如：
+
+```text
+JBSWY3DPEHPK3PXP
+```
+
+2. 将它写入 `config.json`：
+
+```json
+{
+  "web_login_username": "admin",
+  "web_login_password": "your-password",
+  "web_totp_secret": "JBSWY3DPEHPK3PXP"
+}
+```
+
+3. 在验证器中手动录入，或使用如下格式的 `otpauth://` 链接导入：
+
+```text
+otpauth://totp/CliproxyAccountCleaner:admin?secret=JBSWY3DPEHPK3PXP&issuer=CliproxyAccountCleaner
+```
+
+4. 重启服务后，登录页会自动显示“动态码”输入框。此时登录需要同时提供：
+
+- 账号
+- 密码
+- 验证器当前显示的 6 位动态码
+
+注意：
+
+- `web_totp_secret` 只影响 Web 登录，不影响你对下游 CPA 面板使用的 `token`
+- 如果 `web_totp_secret` 配置格式错误，系统会降级为仅密码登录，并在登录页给出提示
+- 当前版本暂未提供网页内生成二维码或绑定验证器的管理界面，启用动作通过配置文件完成
 
 ## 自动巡检配置
 

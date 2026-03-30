@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import asyncio
+import base64
+import binascii
+import hashlib
 import hmac
 import json
 import os
 import secrets
+import struct
 import threading
 import time
 import webbrowser
@@ -64,6 +68,59 @@ def _panel_slug(value):
             out.append("-")
             last_dash = True
     return "".join(out).strip("-")
+
+
+def _normalize_totp_secret(raw):
+    text = str(raw or "").strip().upper()
+    if not text:
+        return "", True
+    out = []
+    for ch in text:
+        if ch in " \t\r\n-":
+            continue
+        if ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567":
+            return "", False
+        out.append(ch)
+    return "".join(out), True
+
+
+def _decode_totp_secret(secret):
+    value = str(secret or "").strip().upper()
+    if not value:
+        return b""
+    padded = value + ("=" * ((8 - (len(value) % 8)) % 8))
+    try:
+        return base64.b32decode(padded, casefold=True)
+    except (binascii.Error, ValueError):
+        return b""
+
+
+def _normalize_totp_code(raw):
+    return "".join(ch for ch in str(raw or "") if ch.isdigit())
+
+
+def _totp_code(secret_bytes, now_ts=None, step=30, digits=6):
+    now = int(time.time() if now_ts is None else now_ts)
+    counter = max(0, now // int(step))
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(secret_bytes, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    truncated = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(truncated % (10 ** int(digits))).zfill(int(digits))
+
+
+def _verify_totp(secret, code, now_ts=None, step=30, digits=6, window=1):
+    normalized_code = _normalize_totp_code(code)
+    if len(normalized_code) != int(digits):
+        return False
+    secret_bytes = _decode_totp_secret(secret)
+    if not secret_bytes:
+        return False
+    now = int(time.time() if now_ts is None else now_ts)
+    for offset in range(-int(window), int(window) + 1):
+        if hmac.compare_digest(normalized_code, _totp_code(secret_bytes, now + (offset * int(step)), step=step, digits=digits)):
+            return True
+    return False
 
 
 DELETE_HISTORY_FILENAME = "delete_history.json"
@@ -3021,6 +3078,9 @@ class AuthManager:
     def __init__(self, conf, config_path, save_cb):
         self.cookie_name = "cliproxy_session"
         self.session_ttl = 24 * 60 * 60
+        self.totp_step = 30
+        self.totp_digits = 6
+        self.totp_window = 1
         self._save_cb = save_cb
         self.config_path = str(config_path or "")
         self.lock = threading.RLock()
@@ -3028,6 +3088,8 @@ class AuthManager:
         self.enabled = False
         self.username = ""
         self.password = ""
+        self.totp_secret = ""
+        self.totp_enabled = False
         self.config_error = ""
         self.refresh(conf, config_exists=os.path.exists(self.config_path))
         self.ensure_config_keys(conf)
@@ -3038,11 +3100,18 @@ class AuthManager:
             conf["web_login_username"] = ""; changed = True
         if "web_login_password" not in conf:
             conf["web_login_password"] = ""; changed = True
+        if "web_totp_secret" not in conf:
+            conf["web_totp_secret"] = ""; changed = True
         if changed:
             try:
                 self._save_cb()
             except Exception as e:
                 self.config_error = f"config.json 无法写入登录字段: {e}"
+
+    def _append_config_error(self, message):
+        if not message:
+            return
+        self.config_error = f"{self.config_error} {message}".strip() if self.config_error else str(message)
 
     def refresh(self, conf, config_exists=True):
         with self.lock:
@@ -3050,6 +3119,9 @@ class AuthManager:
             self.config_error = ""
             user = conf.get("web_login_username")
             pwd = conf.get("web_login_password")
+            totp_secret = conf.get("web_totp_secret")
+            self.totp_secret = ""
+            self.totp_enabled = False
             if user is None and pwd is None:
                 self.enabled = False; self.username = ""; self.password = ""
                 if not config_exists:
@@ -3067,6 +3139,18 @@ class AuthManager:
             if len(user) > 128 or len(pwd) > 256:
                 self.enabled = False; self.username = ""; self.password = ""
                 self.config_error = "登录配置长度不合法，已降级为免登录。"; return
+            if totp_secret is None:
+                totp_secret = ""
+            if not isinstance(totp_secret, str):
+                self._append_config_error("二步验证密钥字段类型错误，已降级为仅密码登录。")
+            else:
+                normalized_secret, secret_ok = _normalize_totp_secret(totp_secret)
+                if totp_secret.strip():
+                    if not secret_ok or not _decode_totp_secret(normalized_secret):
+                        self._append_config_error("二步验证密钥格式错误，已降级为仅密码登录。")
+                    else:
+                        self.totp_secret = normalized_secret
+                        self.totp_enabled = True
             self.enabled = True; self.username = user; self.password = pwd
 
     def _cleanup_sessions(self):
@@ -3093,7 +3177,7 @@ class AuthManager:
         with self.lock:
             return self._is_authenticated_locked(headers)
 
-    def login(self, username, password):
+    def login(self, username, password, otp_code=None):
         u = str(username or "").strip(); p = str(password or "").strip()
         if len(u) < 1 or len(p) < 1 or len(u) > 128 or len(p) > 256:
             return {"ok": False, "error": "账号或密码错误。"}
@@ -3104,6 +3188,8 @@ class AuthManager:
                 return {"ok": True, "token": ""}
             if not (hmac.compare_digest(u, self.username) and hmac.compare_digest(p, self.password)):
                 return {"ok": False, "error": "账号或密码错误。"}
+            if self.totp_enabled and not _verify_totp(self.totp_secret, otp_code, step=self.totp_step, digits=self.totp_digits, window=self.totp_window):
+                return {"ok": False, "error": "二步验证码错误。"}
             token = secrets.token_urlsafe(32)
             self.sessions[token] = int(time.time()) + self.session_ttl
             return {"ok": True, "token": token}
@@ -3119,12 +3205,37 @@ class AuthManager:
         with self.lock:
             return {"ok": True, "enabled": self.enabled,
                     "authenticated": self._is_authenticated_locked(headers),
+                    "totp_enabled": self.totp_enabled,
+                    "totp_required": self.enabled and self.totp_enabled,
+                    "totp_digits": self.totp_digits,
                     "config_error": self.config_error}
 
-    def cookie_header(self, token):
+    def request_is_secure(self, headers):
+        for key in ("X-Forwarded-Proto", "X-Forwarded-Scheme"):
+            value = str(headers.get(key) or "")
+            proto = value.split(",", 1)[0].strip().lower()
+            if proto:
+                return proto == "https"
+        forwarded_ssl = str(headers.get("X-Forwarded-Ssl") or "").strip().lower()
+        if forwarded_ssl in {"on", "1", "true", "yes"}:
+            return True
+        for key in ("Origin", "Referer"):
+            value = str(headers.get(key) or "").strip().lower()
+            if value.startswith("https://"):
+                return True
+            if value.startswith("http://"):
+                return False
+        return False
+
+    def cookie_header(self, token, secure=False):
+        parts = [f"{self.cookie_name}={token or ''}", "Path=/", "HttpOnly", "SameSite=Lax"]
+        if secure:
+            parts.append("Secure")
         if not token:
-            return f"{self.cookie_name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
-        return f"{self.cookie_name}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={self.session_ttl}"
+            parts.append("Max-Age=0")
+        else:
+            parts.append(f"Max-Age={self.session_ttl}")
+        return "; ".join(parts)
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -3232,9 +3343,10 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:10px 8px;overflow:hidden;text-o
 <div class="login-mask" id="loginMask">
 <div class="login-card">
 <h2>登录系统</h2>
-<p>请输入账号和密码后继续</p>
+<p id="loginLead">请输入账号和密码后继续</p>
 <div class="field" style="margin-bottom:10px"><label style="min-width:60px">账号</label><input id="loginUser" maxlength="128" autocomplete="username"></div>
 <div class="field" style="margin-bottom:10px"><label style="min-width:60px">密码</label><input id="loginPass" type="password" maxlength="256" autocomplete="current-password"></div>
+<div class="field" id="loginOtpRow" style="margin-bottom:10px;display:none"><label style="min-width:60px">动态码</label><input id="loginOtp" maxlength="8" inputmode="numeric" autocomplete="one-time-code" placeholder="6位验证码"></div>
 <div class="err" id="loginErr"></div>
 <div style="display:flex;gap:8px"><button class="btn" id="btnDoLogin">登录</button><button class="btn" id="btnLoginClear" type="button">清空</button></div>
 <div class="note" id="loginHint" style="margin-top:10px;display:none"></div>
@@ -3346,12 +3458,13 @@ let QUOTA_STATS_RENDER_KEY="";
 let LAST_PROGRESS_OP="";
 let SETTINGS_COLLAPSED=true;
 let PANEL_EDITOR_ID="";
-const AUTH={enabled:false,authenticated:false};
+const AUTH={enabled:false,authenticated:false,otp_required:false,otp_digits:6};
 const esc=t=>String(t??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 function showLogin(msg=""){const m=document.getElementById("loginMask");if(m)m.style.display="flex";document.getElementById("loginErr").textContent=msg||""}
 function hideLogin(){const m=document.getElementById("loginMask");if(m)m.style.display="none";document.getElementById("loginErr").textContent=""}
 function setLoginHint(text){const n=document.getElementById("loginHint");if(!n)return;if(text){n.style.display="block";n.textContent=text}else{n.style.display="none";n.textContent=""}}
-async function loadAuthState(){const d=await j("/api/auth/state");AUTH.enabled=!!d.enabled;AUTH.authenticated=!!d.authenticated;setLoginHint(d.config_error||"");if(AUTH.enabled&&!AUTH.authenticated)showLogin();else hideLogin();return d}
+function renderLoginState(){const otpRow=document.getElementById("loginOtpRow");if(otpRow)otpRow.style.display=AUTH.otp_required?"flex":"none";const lead=document.getElementById("loginLead");if(lead)lead.textContent=AUTH.otp_required?`请输入账号、密码和 ${AUTH.otp_digits||6} 位动态码后继续`:"请输入账号和密码后继续"}
+async function loadAuthState(){const d=await j("/api/auth/state");AUTH.enabled=!!d.enabled;AUTH.authenticated=!!d.authenticated;AUTH.otp_required=!!d.totp_required;AUTH.otp_digits=Number(d.totp_digits||6)||6;renderLoginState();const hints=[];if(d.config_error)hints.push(d.config_error);if(AUTH.otp_required)hints.push(`已启用二步验证，请输入 ${AUTH.otp_digits} 位动态码。`);setLoginHint(hints.join(" "));if(AUTH.enabled&&!AUTH.authenticated)showLogin();else hideLogin();return d}
 function dclone(v){return JSON.parse(JSON.stringify(v??{}))}
 function isPanelSlugChar(ch){return !!(ch&&/[\p{L}\p{N}]/u.test(ch))}
 function panelSlug(v){const text=String(v??"").trim().toLowerCase();let out="";let dashed=false;for(const ch of text){if(isPanelSlugChar(ch)){out+=ch;dashed=false}else if(out&&!dashed){out+="-";dashed=true}}return out.replace(/^-+|-+$/g,"")}
@@ -3531,8 +3644,8 @@ document.getElementById("btnExportDeactivated").onclick=async()=>{await export40
 document.getElementById("btnHelp").onclick=()=>document.getElementById("helpMask").style.display="flex";
 document.getElementById("btnHelpClose").onclick=()=>document.getElementById("helpMask").style.display="none";
 document.getElementById("helpMask").onclick=e=>{if(e.target.id==="helpMask")e.target.style.display="none"};
-document.getElementById("btnLoginClear").onclick=()=>{document.getElementById("loginUser").value="";document.getElementById("loginPass").value="";document.getElementById("loginErr").textContent=""};
-document.getElementById("btnDoLogin").onclick=async()=>{try{const username=(document.getElementById("loginUser").value||"").trim();const password=document.getElementById("loginPass").value||"";if(!username||!password){document.getElementById("loginErr").textContent="请输入账号和密码";return}await j("/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username,password})});document.getElementById("loginPass").value="";await loadAuthState();const d=await j("/api/state");sync(d.state||d)}catch(e){document.getElementById("loginErr").textContent=e.message||"登录失败"}};
+document.getElementById("btnLoginClear").onclick=()=>{document.getElementById("loginUser").value="";document.getElementById("loginPass").value="";const otp=document.getElementById("loginOtp");if(otp)otp.value="";document.getElementById("loginErr").textContent=""};
+document.getElementById("btnDoLogin").onclick=async()=>{try{const username=(document.getElementById("loginUser").value||"").trim();const password=document.getElementById("loginPass").value||"";const otpCode=((document.getElementById("loginOtp")||{}).value||"").trim();if(!username||!password){document.getElementById("loginErr").textContent="请输入账号和密码";return}if(AUTH.otp_required&&!otpCode){document.getElementById("loginErr").textContent=`请输入 ${AUTH.otp_digits||6} 位动态码`;return}await j("/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username,password,otp_code:otpCode})});document.getElementById("loginPass").value="";if(document.getElementById("loginOtp"))document.getElementById("loginOtp").value="";await loadAuthState();const d=await j("/api/state");sync(d.state||d)}catch(e){document.getElementById("loginErr").textContent=e.message||"登录失败"}};
 document.getElementById("btnLogout").onclick=async()=>{try{await j("/api/auth/logout",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"})}catch(_){}showLogin("已退出登录")};
 (async()=>{try{await loadAuthState();if(AUTH.enabled&&!AUTH.authenticated){document.getElementById("actionLine").textContent="请先登录";return}const d=await j("/api/state");sync(d.state||d);
 /* 如果自动巡检正在运行，自动开启进度轮询 */
@@ -3668,15 +3781,17 @@ def run_web_mode(host, port, no_browser, ns):
             if self.path == "/api/auth/login":
                 sync_auth_runtime()
                 body = self._read_json()
-                ret = auth.login(body.get("username"), body.get("password"))
+                ret = auth.login(body.get("username"), body.get("password"), body.get("otp_code"))
                 if not ret.get("ok"):
                     self._send(401, {"ok": False, "error": ret.get("error") or "登录失败", **auth.auth_state(self.headers)}); return
                 token = str(ret.get("token") or "")
+                secure_cookie = auth.request_is_secure(self.headers)
                 self._send(200, {"ok": True, "message": "登录成功", **auth.auth_state(self.headers)},
-                           extra_headers=[("Set-Cookie", auth.cookie_header(token))] if token else None); return
+                           extra_headers=[("Set-Cookie", auth.cookie_header(token, secure=secure_cookie))] if token else None); return
             if self.path == "/api/auth/logout":
                 auth.logout(self.headers)
-                self._send(200, {"ok": True, "message": "已退出"}, extra_headers=[("Set-Cookie", auth.cookie_header(""))]); return
+                self._send(200, {"ok": True, "message": "已退出"},
+                           extra_headers=[("Set-Cookie", auth.cookie_header("", secure=auth.request_is_secure(self.headers)))]); return
             if self.path != "/api/run":
                 self._send(404, {"ok": False, "error": "not found"}); return
             if self._need_auth():

@@ -43,5 +43,6 @@
   "weekly_quota_threshold": 99,
   "primary_quota_threshold": 99,
   "web_login_username": "",
-  "web_login_password": ""
+  "web_login_password": "",
+  "web_totp_secret": ""
 }
