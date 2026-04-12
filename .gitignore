@@ -7,6 +7,8 @@ __pycache__/
 *.pyd
 .pytest_cache/
 config.json
+config.json.bak-*
+data/
 *history.jsonl
 *accounts.json
 !*.example.json

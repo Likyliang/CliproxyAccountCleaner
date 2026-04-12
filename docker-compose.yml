@@ -4,10 +4,16 @@ services:
   cliproxy-account-cleaner:
     build: .
     container_name: cliproxy-account-cleaner
-    ports:
-      - "8765:8765"
+    network_mode: host
     volumes:
       - ./config.json:/app/config.json
+      - ./CliproxyAccountCleaner.py:/app/CliproxyAccountCleaner.py:ro
+      - ./cliproxy_web_mode.py:/app/cliproxy_web_mode.py:ro
+      - ./credential_db.py:/app/credential_db.py:ro
+      - ./priority_sync.py:/app/priority_sync.py:ro
+      - ./priority_sync_ssh.py:/app/priority_sync_ssh.py:ro
       - ./data:/data
+      - /home/lianghao/服务器信息.txt:/data/server-info.txt:ro
+      - /home/lianghao/.ssh/known_hosts:/data/known_hosts:ro
     restart: unless-stopped
     command: ["python", "CliproxyAccountCleaner.py", "--host", "0.0.0.0", "--port", "8765", "--no-browser"]

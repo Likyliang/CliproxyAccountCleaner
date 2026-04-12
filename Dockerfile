@@ -7,9 +7,15 @@ WORKDIR /app
 
 COPY CliproxyAccountCleaner.py /app/
 COPY cliproxy_web_mode.py /app/
+COPY credential_db.py /app/
+COPY priority_sync.py /app/
+COPY priority_sync_ssh.py /app/
 COPY config.example.json /app/config.json
 
-RUN pip install --no-cache-dir requests aiohttp
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-client sshpass \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir requests aiohttp
 
 EXPOSE 8765
 

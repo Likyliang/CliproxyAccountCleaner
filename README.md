@@ -173,6 +173,7 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `retries`
 - `weekly_quota_threshold`
 - `primary_quota_threshold`
+- `auto_enabled`
 - `auto_interval_minutes`
 - `auto_action_401`
 - `auto_action_quota`
@@ -217,6 +218,7 @@ CLI 版适合服务器或 SSH 环境，支持：
   "retries": 1,
   "weekly_quota_threshold": 99,
   "primary_quota_threshold": 99,
+  "auto_enabled": false,
   "auto_interval_minutes": 30,
   "auto_action_401": "停用",
   "auto_action_quota": "关闭",
@@ -286,6 +288,7 @@ otpauth://totp/CliproxyAccountCleaner:admin?secret=JBSWY3DPEHPK3PXP&issuer=Clipr
 
 GUI、CLI、Web 共用以下行为：
 
+- `auto_enabled`：是否保持自动巡检长期启用；Web 模式重启后会按这个值自动恢复
 - `auto_interval_minutes`：自动巡检间隔（分钟）
 - `auto_action_401`：401 账号自动处理方式，支持 `停用` / `删除` / `仅标记`
 - `auto_action_quota`：额度耗尽账号自动处理方式，支持 `关闭` / `删除` / `仅标记`

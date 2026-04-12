@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+BASE_DIR="/home/lianghao/docker-projects/CliproxyAccountCleaner"
+PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
+SCRIPT_PATH="${BASE_DIR}/priority_sync.py"
+LOG_DIR="${BASE_DIR}/logs"
+DATA_DIR="${BASE_DIR}/data"
+LOCK_FILE="${DATA_DIR}/priority-sync-daily.lock"
+LOG_FILE="${LOG_DIR}/priority-sync-daily.log"
+PATROL_TIMEOUT_SECONDS="${PATROL_TIMEOUT_SECONDS:-10800}"
+ENABLE_NON401="${ENABLE_NON401:-0}"
+
+mkdir -p "${LOG_DIR}" "${DATA_DIR}"
+
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+  printf '%s [priority-sync-daily] another run is in progress\n' "$(date '+%Y-%m-%d %H:%M:%S%z')" >> "${LOG_FILE}"
+  exit 0
+fi
+
+ARGS=(
+  "${SCRIPT_PATH}"
+  workflow
+  --patrol-timeout-seconds "${PATROL_TIMEOUT_SECONDS}"
+  --notify
+  --yes
+)
+
+if [[ "${ENABLE_NON401}" == "1" ]]; then
+  ARGS+=(--enable-non401)
+fi
+
+{
+  printf '%s [priority-sync-daily] start enable_non401=%s\n' "$(date '+%Y-%m-%d %H:%M:%S%z')" "${ENABLE_NON401}"
+  "${PYTHON_BIN}" "${ARGS[@]}"
+  printf '%s [priority-sync-daily] done\n' "$(date '+%Y-%m-%d %H:%M:%S%z')"
+} >> "${LOG_FILE}" 2>&1
