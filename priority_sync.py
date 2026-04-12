@@ -24,12 +24,11 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from credential_db import CredentialDB, credential_db_path
+from credential_db import CredentialDB, credential_db_path, data_dir_path
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
-SHARED_DATA_DIR = Path("/data")
-DATA_DIR = SHARED_DATA_DIR if SHARED_DATA_DIR.exists() else (HERE / "data")
+DATA_DIR = data_dir_path(CONFIG_PATH)
 BACKUP_ROOT = DATA_DIR / "priority-sync-backups"
 REPORT_ROOT = DATA_DIR / "priority-sync-reports"
 LOG_ROOT = HERE / "logs"
@@ -691,6 +690,18 @@ def write_workflow_report(report: dict) -> Path:
     return path
 
 
+def try_write_workflow_report(report: dict) -> Optional[Path]:
+    try:
+        path = write_workflow_report(report)
+        report["report_path"] = str(path)
+        report.pop("report_write_error", None)
+        return path
+    except Exception as exc:
+        report["report_write_error"] = str(exc)
+        print(f"WARN: workflow report write failed: {exc}", file=sys.stderr)
+        return None
+
+
 def send_tg_notification(message: str, notify_script: Path = DEFAULT_NOTIFY_SCRIPT) -> bool:
     if not notify_script.exists():
         print(f"WARN: notify script missing: {notify_script}", file=sys.stderr)
@@ -767,6 +778,8 @@ def format_tg_message(report: dict) -> str:
         )
     if report.get("report_path"):
         lines.append(f"报告: {report['report_path']}")
+    if report.get("report_write_error"):
+        lines.append(f"报告写入失败: {report['report_write_error']}")
     if report.get("error"):
         lines.append(f"错误: {report['error']}")
     return "\n".join(lines)
@@ -997,11 +1010,11 @@ def main() -> int:
                 stamp = apply_plan(config, args.cpamanager_base, filtered_plan, only_panel)
                 sync_priority_plan_to_db(Path(args.config), filtered_plan, applied=True)
                 report["apply"] = {"backup_stamp": stamp, "changed": change_summary.get("changed", 0)}
-            report_path = write_workflow_report(report)
-            report["report_path"] = str(report_path)
+            report_path = try_write_workflow_report(report)
             if args.notify:
                 send_tg_notification(format_tg_message(report))
-            print(f"workflow_report={report_path}")
+            if report_path is not None:
+                print(f"workflow_report={report_path}")
             if args.yes and report.get("apply"):
                 print(f"backup_stamp={report['apply']['backup_stamp']}")
             print_plan(filtered_plan, summary, only_panel)
@@ -1009,8 +1022,7 @@ def main() -> int:
         except Exception as exc:
             report["status"] = "failed"
             report["error"] = str(exc)
-            report_path = write_workflow_report(report)
-            report["report_path"] = str(report_path)
+            try_write_workflow_report(report)
             if args.notify:
                 send_tg_notification(format_tg_message(report))
             raise

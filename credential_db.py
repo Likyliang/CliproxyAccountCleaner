@@ -14,12 +14,29 @@ SCHEMA_VERSION = 1
 PRIORITY_GROUPS = ("d0", "d1", "d2", "d3", "d4", "d5", "d6", "reset_at_missing", "quota_exhausted", "invalid_401")
 
 
-def credential_db_path(config_path) -> Path:
+def data_dir_path(config_path=None) -> Path:
+    override = str(os.environ.get("CLIPROXY_DATA_DIR") or "").strip()
+    if override:
+        path = Path(override).expanduser()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
     shared_dir = Path("/data")
     if shared_dir.is_dir() and os.access(shared_dir, os.W_OK):
-        return shared_dir / "credential_state.db"
-    base = Path(config_path).expanduser().resolve().parent
-    return base / "data" / "credential_state.db"
+        return shared_dir
+    if config_path is None:
+        base = Path(__file__).resolve().parent
+    else:
+        base = Path(config_path).expanduser().resolve().parent
+    path = base / "data"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def credential_db_path(config_path) -> Path:
+    override = str(os.environ.get("CLIPROXY_CREDENTIAL_DB_PATH") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return data_dir_path(config_path) / "credential_state.db"
 
 
 class CredentialDB:

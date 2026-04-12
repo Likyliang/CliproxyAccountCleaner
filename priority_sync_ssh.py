@@ -49,6 +49,7 @@ def load_priority_sync_module():
 
 
 mod = load_priority_sync_module()
+BACKUP_ROOT = mod.DATA_DIR / "priority-sync-ssh-backups"
 
 
 class SSHSyncError(RuntimeError):
