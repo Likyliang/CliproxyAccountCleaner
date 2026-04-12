@@ -4854,6 +4854,9 @@ class AuthManager:
 # Web Page HTML
 # ─────────────────────────────────────────────────────────────────
 
+WEB_ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_assets")
+WEB_WALLPAPER_DIR = os.path.join(WEB_ASSET_DIR, "wallpapers")
+
 WEB_PAGE = r"""<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -4991,7 +4994,92 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:10px 8px;overflow:hidden;text-o
 @keyframes cardIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
 @media (max-width:980px){.row{grid-template-columns:repeat(6,minmax(80px,1fr))}.s6,.s5,.s4,.s3,.s2{grid-column:span 6}.table-wrap{max-height:45vh}.status-strip,.delete-stats,.panel-manager,.hero-grid,.task-stack-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:720px){.window{margin:10px;border-radius:18px;min-height:calc(100% - 20px)}.topline{padding:14px 14px 10px}.section{margin:0 8px 10px;padding:12px 12px 8px}.table-wrap{margin:0 8px 10px;border-radius:16px}.status-strip,.panel-manager,.delete-stats,.hero-grid,.task-stack-grid{grid-template-columns:repeat(1,minmax(0,1fr))}#summaryLine{font-size:17px}}
-</style></head><body>
+</style>
+<style>
+:root{--wallpaper-image:url('/wallpapers/alpine-eva.jpg');--bg:#e9f1f6;--panel:rgba(228,240,248,.28);--panel-strong:rgba(247,251,255,.62);--line:rgba(255,255,255,.32);--line2:rgba(182,208,226,.52);--glass:rgba(255,255,255,.2);--glass-strong:rgba(255,255,255,.34);--btn:#4f8fbe;--btn2:#1f4f7c;--text:#102536;--muted:#4f687a;--thead:rgba(230,243,251,.9);--shadow:0 30px 72px rgba(15,39,60,.18);--shadow-soft:0 14px 34px rgba(18,47,72,.12)}
+body{position:relative;isolation:isolate;background:linear-gradient(180deg,#edf4f9 0%,#f5f9fb 100%);color:var(--text);overflow-x:hidden}
+body::before{content:"";position:fixed;inset:-4%;background-image:radial-gradient(circle at 18% 16%,rgba(122,192,255,.22),transparent 22%),linear-gradient(180deg,rgba(12,25,38,.2),rgba(18,37,55,.08)),var(--wallpaper-image);background-size:cover,auto,cover;background-position:center,center,center;filter:saturate(1.08) brightness(.95) contrast(1.02);transform:scale(1.05);z-index:-2;animation:ambientShift 28s ease-in-out infinite alternate}
+body::after{content:"";position:fixed;inset:0;background:linear-gradient(180deg,rgba(235,245,251,.32),rgba(244,249,252,.68) 44%,rgba(248,251,253,.88)),radial-gradient(circle at 12% 0%,rgba(255,255,255,.34),transparent 34%),radial-gradient(circle at 88% 10%,rgba(170,220,255,.18),transparent 24%),radial-gradient(circle at 50% 100%,rgba(255,228,188,.14),transparent 28%);backdrop-filter:blur(20px) saturate(124%);z-index:-1}
+body[data-scene="alpine"]{--wallpaper-image:url('/wallpapers/alpine-eva.jpg')}
+body[data-scene="louise"]{--wallpaper-image:url('/wallpapers/lake-louise.jpg')}
+body[data-scene="glacier"]{--wallpaper-image:url('/wallpapers/glacier-morning.jpg')}
+::-webkit-scrollbar{width:11px;height:11px}
+::-webkit-scrollbar-track{background:rgba(241,247,251,.42)}
+::-webkit-scrollbar-thumb{background:linear-gradient(180deg,rgba(106,152,186,.66),rgba(60,101,135,.76));border-radius:999px;border:2px solid rgba(240,246,250,.74)}
+.window{position:relative;margin:18px;border:1px solid rgba(255,255,255,.34);background:linear-gradient(180deg,rgba(227,239,248,.36),rgba(255,255,255,.16));backdrop-filter:blur(28px) saturate(165%);min-height:calc(100% - 36px);box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.42)}
+.window::before{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(255,255,255,.18),rgba(255,255,255,0) 22%,rgba(167,209,236,.08) 100%);pointer-events:none}
+.topline{padding:22px 24px 16px;border-bottom:1px solid rgba(255,255,255,.22);background:linear-gradient(180deg,rgba(244,250,254,.5),rgba(223,237,247,.18));backdrop-filter:blur(22px) saturate(150%);align-items:center}
+.headline{display:flex;flex-direction:column;gap:12px;max-width:min(920px,100%)}
+#summaryLine{font-size:22px;font-weight:800;line-height:1.35;color:#0d2436;text-shadow:0 1px 0 rgba(255,255,255,.42)}
+.scene-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.scene-label{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#5d7687;font-weight:700}
+.scene-picker{display:flex;gap:8px;flex-wrap:wrap}
+.scene-chip{appearance:none;display:inline-flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.34);background:linear-gradient(180deg,rgba(255,255,255,.42),rgba(214,231,243,.22));color:#17324a;padding:7px 12px;border-radius:999px;min-height:34px;font-size:12px;font-weight:700;cursor:pointer;backdrop-filter:blur(18px);box-shadow:0 10px 22px rgba(24,56,82,.12),inset 0 1px 0 rgba(255,255,255,.36);transition:transform .2s ease,box-shadow .2s ease,background .2s ease,border-color .2s ease}
+.scene-chip:hover{transform:translateY(-1px);box-shadow:0 14px 28px rgba(24,56,82,.16),inset 0 1px 0 rgba(255,255,255,.42)}
+.scene-chip.active{background:linear-gradient(180deg,rgba(75,136,184,.95),rgba(34,83,122,.94));border-color:rgba(196,230,255,.34);color:#f5fbff;box-shadow:0 16px 30px rgba(25,59,88,.24),inset 0 1px 0 rgba(255,255,255,.24)}
+.toolbar{gap:10px;align-items:center}
+.btn{position:relative;overflow:hidden;border:1px solid rgba(255,255,255,.24);background:linear-gradient(180deg,rgba(81,143,189,.96),rgba(34,82,122,.96));color:#f7fbff;padding:8px 15px;min-height:38px;border-radius:14px;box-shadow:0 14px 26px rgba(25,59,88,.22),inset 0 1px 0 rgba(255,255,255,.32),inset 0 -1px 0 rgba(12,27,42,.16);transition:transform .18s ease,box-shadow .18s ease,filter .18s ease,background .18s ease}
+.btn::before{content:"";position:absolute;left:1px;right:1px;top:1px;height:48%;border-radius:inherit;background:linear-gradient(180deg,rgba(255,255,255,.38),rgba(255,255,255,0));pointer-events:none}
+.btn:hover{background:linear-gradient(180deg,rgba(96,160,208,.98),rgba(39,91,132,.98));transform:translateY(-1px);box-shadow:0 18px 30px rgba(25,59,88,.26),inset 0 1px 0 rgba(255,255,255,.36),inset 0 -1px 0 rgba(12,27,42,.18)}
+.btn:focus-visible{outline:none;box-shadow:0 0 0 4px rgba(115,185,255,.2),0 18px 30px rgba(25,59,88,.26)}
+.btn:active{transform:translateY(1px);filter:saturate(.95)}
+.btn:disabled{opacity:.55;cursor:not-allowed;transform:none;box-shadow:none}
+.btn.soft{background:linear-gradient(180deg,rgba(255,255,255,.62),rgba(218,233,243,.3));border-color:rgba(255,255,255,.32);color:#17324b;box-shadow:0 10px 22px rgba(24,56,82,.12),inset 0 1px 0 rgba(255,255,255,.44)}
+.btn.soft:hover{background:linear-gradient(180deg,rgba(255,255,255,.78),rgba(225,239,247,.4));color:#102739}
+.btn.danger{background:linear-gradient(180deg,rgba(225,116,143,.95),rgba(182,58,89,.96));border-color:rgba(255,214,224,.3);box-shadow:0 14px 26px rgba(121,31,60,.18),inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(56,11,25,.2)}
+.section,.table-wrap,.panelbar,.hero-card,.status-card,.panel-card,.task-stack-card,.delete-card,.progress-wrap,.login-card,.modal,.note{border-color:rgba(255,255,255,.28)!important;background:linear-gradient(180deg,rgba(255,255,255,.4),rgba(220,236,245,.18))!important;backdrop-filter:blur(18px) saturate(150%);box-shadow:var(--shadow-soft)!important}
+.section{padding:15px 17px 11px}
+.title{color:#143149}
+.hero-card,.status-card,.delete-card,.panel-card,.task-stack-card{box-shadow:0 16px 30px rgba(18,47,72,.12),inset 0 1px 0 rgba(255,255,255,.34)!important}
+.hero-label,.status-card .k,.delete-card .k,.panelbar-title,.panel-manager-sub,.panel-card-url,.panel-card-meta,.task-stack-next,.task-stack-foot,.panel-schedule-time,.status-note,.cell-sub,.note,.panel-toggle,.login-card p{color:#537083}
+.hero-value,.status-card .v,.delete-card .v,.panel-card-title,.task-stack-title,.task-stack-kind,.panel-schedule-kind,.cell-main{color:#10283c}
+.hero-sub,.status-card .s,.delete-card .s,.task-stack-time{color:#5c778a}
+.status-strip{margin-top:12px}
+.status-card.ok,.task-stack-item.kind-frontier_quota{border-color:rgba(161,224,207,.52)!important;background:linear-gradient(180deg,rgba(249,255,252,.66),rgba(229,248,239,.28))!important}
+.status-card.warn,.task-stack-item.kind-quota_recovery{border-color:rgba(244,208,170,.5)!important;background:linear-gradient(180deg,rgba(255,250,244,.7),rgba(248,236,215,.32))!important}
+.status-card.off{border-color:rgba(216,226,234,.52)!important;background:linear-gradient(180deg,rgba(250,252,254,.68),rgba(230,237,243,.24))!important}
+.table-wrap{background:linear-gradient(180deg,rgba(251,254,255,.46),rgba(221,236,245,.18))!important}
+thead th{background:linear-gradient(180deg,rgba(235,246,253,.94),rgba(215,232,243,.72));border-bottom-color:rgba(183,207,224,.48);color:#4a677c}
+tbody td{border-bottom-color:rgba(190,213,228,.34);background:rgba(247,251,254,.6)}
+tbody tr:hover td{background:rgba(255,255,255,.78)}
+tbody tr.sel td{background:rgba(211,232,246,.76)}
+.field label{color:#466274}
+.field input,.field select,.field textarea{border-color:rgba(255,255,255,.34);background:rgba(249,252,255,.68);box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 8px 18px rgba(25,59,88,.05)}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:rgba(104,176,236,.64);box-shadow:0 0 0 4px rgba(105,180,244,.14),inset 0 1px 0 rgba(255,255,255,.62)}
+.progress-bar-outer{background:rgba(205,224,236,.64)}
+.progress-bar-inner{background:linear-gradient(90deg,#86cff5,#4b84b9)}
+.progress-text,.panelbar-note{color:#5b7488}
+.progress-text b{color:#163149}
+.progress-stats .ps-item{background:rgba(248,252,255,.54);border-color:rgba(200,219,231,.44)}
+.ps-item.bad{background:rgba(255,237,242,.72);border-color:rgba(243,169,187,.44);color:#b24b6e}
+.panelbar{background:linear-gradient(180deg,rgba(244,250,254,.44),rgba(225,238,246,.18))!important}
+.paneltab{border-color:rgba(255,255,255,.32);background:linear-gradient(180deg,rgba(255,255,255,.56),rgba(220,236,245,.26));color:#14314a;box-shadow:0 8px 18px rgba(24,56,82,.1),inset 0 1px 0 rgba(255,255,255,.34)}
+.paneltab:hover{border-color:rgba(142,189,221,.5);background:linear-gradient(180deg,rgba(255,255,255,.7),rgba(226,239,247,.34))}
+.paneltab.active{background:linear-gradient(180deg,rgba(86,150,198,.96),rgba(37,86,125,.96));border-color:rgba(198,230,254,.3);color:#f7fbff;box-shadow:0 16px 28px rgba(24,56,82,.2),inset 0 1px 0 rgba(255,255,255,.22)}
+.panel-badge,.task-stack-badge{border-color:rgba(255,255,255,.3);background:rgba(248,252,255,.52);color:#35546a}
+.panel-badge.active,.task-stack-badge.current{background:rgba(226,241,252,.74);border-color:rgba(144,198,233,.44);color:#20547a}
+.panel-badge.ok,.task-stack-badge.ok{background:rgba(235,248,240,.78);border-color:rgba(163,221,201,.46);color:#2c6f54}
+.panel-badge.off,.task-stack-badge.off{background:rgba(241,246,249,.7);border-color:rgba(210,223,232,.5);color:#607a8e}
+.panel-schedule-item,.task-stack-item{border-color:rgba(255,255,255,.28);background:linear-gradient(180deg,rgba(250,253,255,.62),rgba(224,238,247,.28))}
+.task-stack-item.kind-big_patrol{border-color:rgba(170,205,232,.52)!important;background:linear-gradient(180deg,rgba(242,249,255,.76),rgba(226,239,248,.34))!important}
+.task-stack-item.is-next,.panel-card.active{box-shadow:0 18px 34px rgba(24,56,82,.16),inset 0 1px 0 rgba(255,255,255,.38)!important}
+.delete-card .v{color:#17324b}
+.status-chip{border-color:transparent;box-shadow:inset 0 1px 0 rgba(255,255,255,.36)}
+.status-active{background:rgba(232,248,240,.82);color:#2a7356;border-color:rgba(160,221,200,.48)}
+.status-closed{background:rgba(240,245,249,.8);color:#5b7182;border-color:rgba(200,215,226,.5)}
+.status-standby{background:rgba(238,242,254,.82);color:#5a68a6;border-color:rgba(200,206,244,.54)}
+.status-invalid_401{background:rgba(255,234,240,.84);color:#c24b6f;border-color:rgba(243,173,192,.52)}
+.status-invalid_quota{background:rgba(255,244,232,.84);color:#be7a2e;border-color:rgba(239,203,156,.54)}
+.status-unknown{background:rgba(234,242,255,.84);color:#3f6999;border-color:rgba(182,205,238,.54)}
+.statusbar{border-top-color:rgba(255,255,255,.22);background:linear-gradient(180deg,rgba(245,250,254,.48),rgba(225,238,246,.2));color:#597284}
+.modal-mask{background:rgba(13,27,41,.22);backdrop-filter:blur(10px);z-index:1200}
+.modal pre{background:rgba(249,252,255,.72);border-color:rgba(201,220,231,.52)}
+.login-mask{background:rgba(231,241,247,.38);backdrop-filter:blur(14px)}
+.login-card h2{color:#163149}
+@keyframes ambientShift{from{transform:scale(1.05) translate3d(-1.25%,0,0)}to{transform:scale(1.08) translate3d(1.25%,-1%,0)}}
+@media (max-width:980px){.headline{max-width:100%}.toolbar{width:100%}.toolbar .btn{flex:1 1 160px}}
+@media (max-width:720px){body::before{inset:-8%}body::after{backdrop-filter:blur(12px) saturate(118%)}.window{margin:10px}.topline{padding:16px 16px 12px}.headline{gap:10px}.scene-bar{align-items:flex-start;flex-direction:column}.scene-picker{width:100%}.scene-chip{flex:1 1 calc(50% - 8px);justify-content:center}#summaryLine{font-size:18px}.toolbar .btn{flex:1 1 calc(50% - 10px)}}
+</style></head><body data-scene="alpine">
 <div class="login-mask" id="loginMask">
 <div class="login-card">
 <h2>登录系统</h2>
@@ -5004,7 +5092,7 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:10px 8px;overflow:hidden;text-o
 <div class="note" id="loginHint" style="margin-top:10px;display:none"></div>
 </div></div>
 <div class="window">
-<div class="topline"><div id="summaryLine">加载中...</div><div class="toolbar"><button class="btn" id="btnRefreshTop">刷新账号列表</button><button class="btn" id="btnHelp">使用说明</button><button class="btn danger" id="btnLogout">退出登录</button></div></div>
+<div class="topline"><div class="headline"><div id="summaryLine">加载中...</div><div class="scene-bar"><div class="scene-label">壁纸氛围</div><div class="scene-picker" id="scenePicker"></div></div></div><div class="toolbar"><button class="btn" id="btnRefreshTop">刷新账号列表</button><button class="btn" id="btnHelp">使用说明</button><button class="btn danger" id="btnLogout">退出登录</button></div></div>
 <div class="hero-strip"><div class="hero-grid" id="heroGrid"></div><div class="status-strip" id="statusStrip"></div></div>
 <div class="panelbar" id="panelBar"><div class="panelbar-title">当前 CPA 工作区</div><div class="paneltabs" id="panelTabs"></div><div class="note panelbar-note" id="panelScopeLine">手动操作默认只作用当前面板；自动调度仍会按所有启用面板执行。</div></div>
 <div class="section">
@@ -5130,6 +5218,12 @@ let SETTINGS_COLLAPSED=true;
 let PANEL_EDITOR_ID="";
 const AUTH={enabled:false,authenticated:false,otp_required:false,otp_digits:6};
 const esc=t=>String(t??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+const WALLPAPER_SCENES=[{id:"alpine",label:"雪山湖泊",hint:"冷冽通透",credit:"Eva Lake · Unsplash"},{id:"louise",label:"澄蓝高湖",hint:"晴空层次更明快",credit:"Lake Louise · Unsplash"},{id:"glacier",label:"冰川晨雾",hint:"柔和又有空间感",credit:"Glacier Morning · Unsplash"}];
+function sceneExists(sceneId){return WALLPAPER_SCENES.some(scene=>scene.id===sceneId)}
+function currentSceneId(){return sceneExists(document.body.dataset.scene)?document.body.dataset.scene:WALLPAPER_SCENES[0].id}
+function renderScenePicker(){const box=document.getElementById("scenePicker");if(!box)return;const active=currentSceneId();box.innerHTML=WALLPAPER_SCENES.map(scene=>`<button class="scene-chip${scene.id===active?" active":""}" type="button" data-scene="${scene.id}" title="${esc(scene.credit)} · ${esc(scene.hint)}">${esc(scene.label)}</button>`).join("")}
+function applyScene(sceneId,persist=true){const next=sceneExists(sceneId)?sceneId:WALLPAPER_SCENES[0].id;document.body.dataset.scene=next;renderScenePicker();if(!persist)return;try{window.localStorage.setItem("cliproxy-wallpaper-scene",next)}catch(_){}} 
+function initScenePicker(){const box=document.getElementById("scenePicker");if(!box)return;box.addEventListener("click",e=>{const btn=e.target.closest("[data-scene]");if(!btn)return;applyScene(btn.dataset.scene||"")});let saved="";try{saved=window.localStorage.getItem("cliproxy-wallpaper-scene")||""}catch(_){saved=""}applyScene(saved||WALLPAPER_SCENES[0].id,false)}
 function showLogin(msg=""){const m=document.getElementById("loginMask");if(m)m.style.display="flex";document.getElementById("loginErr").textContent=msg||""}
 function hideLogin(){const m=document.getElementById("loginMask");if(m)m.style.display="none";document.getElementById("loginErr").textContent=""}
 function setLoginHint(text){const n=document.getElementById("loginHint");if(!n)return;if(text){n.style.display="block";n.textContent=text}else{n.style.display="none";n.textContent=""}}
@@ -5343,6 +5437,7 @@ document.getElementById("helpMask").onclick=e=>{if(e.target.id==="helpMask")e.ta
 document.getElementById("btnLoginClear").onclick=()=>{document.getElementById("loginUser").value="";document.getElementById("loginPass").value="";const otp=document.getElementById("loginOtp");if(otp)otp.value="";document.getElementById("loginErr").textContent=""};
 document.getElementById("btnDoLogin").onclick=async()=>{try{const username=(document.getElementById("loginUser").value||"").trim();const password=document.getElementById("loginPass").value||"";const otpCode=((document.getElementById("loginOtp")||{}).value||"").trim();if(!username||!password){document.getElementById("loginErr").textContent="请输入账号和密码";return}if(AUTH.otp_required&&!otpCode){document.getElementById("loginErr").textContent=`请输入 ${AUTH.otp_digits||6} 位动态码`;return}await j("/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username,password,otp_code:otpCode})});document.getElementById("loginPass").value="";if(document.getElementById("loginOtp"))document.getElementById("loginOtp").value="";await loadAuthState();const d=await j("/api/state");sync(d.state||d)}catch(e){document.getElementById("loginErr").textContent=e.message||"登录失败"}};
 document.getElementById("btnLogout").onclick=async()=>{try{await j("/api/auth/logout",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"})}catch(_){}showLogin("已退出登录")};
+initScenePicker();
 (async()=>{try{await loadAuthState();if(AUTH.enabled&&!AUTH.authenticated){document.getElementById("actionLine").textContent="请先登录";return}const d=await j("/api/state");sync(d.state||d);
 /* 如果自动巡检正在运行，自动开启进度轮询 */
 if(d.state&&d.state.auto&&d.state.auto.running)startAutoProgressPoll();
@@ -5461,11 +5556,16 @@ def run_web_mode(host, port, no_browser, ns):
                 data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             elif isinstance(payload, str):
                 data = payload.encode("utf-8")
+            elif isinstance(payload, (bytes, bytearray)):
+                data = bytes(payload)
             else:
                 data = b""
+            extra_headers = list(extra_headers or [])
+            existing = {str(k).lower() for k, _ in extra_headers}
             self.send_response(code)
             self.send_header("Content-Type", ct)
-            self.send_header("Cache-Control", "no-cache")
+            if "cache-control" not in existing:
+                self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(data)))
             if extra_headers:
                 for k, v in extra_headers:
@@ -5491,14 +5591,31 @@ def run_web_mode(host, port, no_browser, ns):
             return not auth.is_authenticated(self.headers)
 
         def do_GET(self):
-            if self.path == "/":
+            parsed = urlsplit(self.path)
+            path = parsed.path
+            if path == "/":
                 self._send(200, WEB_PAGE, ct="text/html; charset=utf-8"); return
-            if self.path.startswith("/api/auth/state"):
+            if path.startswith("/wallpapers/"):
+                name = os.path.basename(path)
+                if not name:
+                    self._send(404, {"ok": False, "error": "not found"}); return
+                root = os.path.realpath(WEB_WALLPAPER_DIR)
+                target = os.path.realpath(os.path.join(root, name))
+                if not target.startswith(root + os.sep) or not os.path.isfile(target):
+                    self._send(404, {"ok": False, "error": "not found"}); return
+                ext = os.path.splitext(target)[1].lower()
+                ct = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/png" if ext == ".png" else "application/octet-stream")
+                try:
+                    with open(target, "rb") as fh:
+                        payload = fh.read()
+                except Exception as e:
+                    self._send(500, {"ok": False, "error": str(e)}); return
+                self._send(200, payload, ct=ct, extra_headers=[("Cache-Control", "public, max-age=86400")]); return
+            if path.startswith("/api/auth/state"):
                 sync_auth_runtime(); self._send(200, auth.auth_state(self.headers)); return
-            if self.path.startswith("/api/review-401-export"):
+            if path.startswith("/api/review-401-export"):
                 if self._need_auth():
                     self._send(401, {"ok": False, "error": "unauthorized"}); return
-                parsed = urlsplit(self.path)
                 query = parse_qs(parsed.query)
                 panel_id = str((query.get("panel_id") or [""])[0] or "").strip()
                 reason_kind = str((query.get("reason_kind") or [""])[0] or "").strip()
@@ -5507,11 +5624,11 @@ def run_web_mode(host, port, no_browser, ns):
                 reason_part = _panel_slug(payload.get("reason_kind") or "all") or "all"
                 filename = f"review-401-{panel_part}-{reason_part}.json"
                 self._send(200, payload, extra_headers=[("Content-Disposition", f"attachment; filename=\"{filename}\"")]); return
-            if self.path.startswith("/api/progress"):
+            if path.startswith("/api/progress"):
                 if self._need_auth():
                     self._send(401, {"ok": False, "error": "unauthorized"}); return
                 self._send(200, {"ok": True, "progress": state.progress_snapshot()}); return
-            if self.path.startswith("/api/state"):
+            if path.startswith("/api/state"):
                 if self._need_auth():
                     self._send(401, {"ok": False, "error": "unauthorized"}); return
                 self._send(200, {"ok": True, "state": state.snapshot()}); return

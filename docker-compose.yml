@@ -12,6 +12,7 @@ services:
       - ./credential_db.py:/app/credential_db.py:ro
       - ./priority_sync.py:/app/priority_sync.py:ro
       - ./priority_sync_ssh.py:/app/priority_sync_ssh.py:ro
+      - ./web_assets:/app/web_assets:ro
       - ./data:/data
       - /home/lianghao/服务器信息.txt:/data/server-info.txt:ro
       - /home/lianghao/.ssh/known_hosts:/data/known_hosts:ro
