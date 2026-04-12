@@ -1326,6 +1326,51 @@ class PanelState:
             )
         return {"selected": len(selected), "updated": len(ok_names), "failed": len(errors), "ok_names": ok_names, "errors": errors}
 
+    def _repair_quota_priority_drift(self, limit=200, names=None, exclude_names=None, source="quota_priority_repair"):
+        panel_id, _ = self._panel_meta()
+        excluded = set(_names(exclude_names))
+        selected = []
+        if names is not None:
+            state_map = self.credential_db.state_map(panel_id, names)
+            for name in _names(names):
+                if name in excluded:
+                    continue
+                row = state_map.get(name) or {}
+                desired = row.get("priority_desired")
+                current = row.get("priority_current")
+                if not bool(row.get("quota_exhausted")) or desired is None:
+                    continue
+                if current is not None and int(current) == int(desired):
+                    continue
+                selected.append(name)
+        else:
+            for item in self.credential_db.quota_priority_drift_candidates(panel_id, limit=max(1, int(limit or 200))):
+                name = str(item.get("name") or "").strip()
+                if name and name not in excluded:
+                    selected.append(name)
+        selected = _names(selected)
+        if not selected:
+            return {"selected": 0, "updated": 0, "failed": 0, "ok_names": [], "errors": []}
+        result = self._apply_priority_to_names(selected)
+        ok_names = list(result.get("ok_names") or [])
+        if ok_names:
+            now_ts = _now_ts()
+            self._db_append_events(
+                [
+                    {
+                        "panel_id": panel_id,
+                        "name": name,
+                        "event_type": "quota_priority_repaired",
+                        "event_source": source,
+                        "status_key": "invalid_quota",
+                        "payload": {"priority_group": "quota_exhausted"},
+                        "created_at": now_ts,
+                    }
+                    for name in ok_names
+                ]
+            )
+        return result
+
     def frontier_quota_check(self, limit=100):
         if not self.rows:
             self.refresh()
@@ -1361,18 +1406,30 @@ class PanelState:
             touched_names = [str(item.get("name") or "").strip() for item in ret if str(item.get("name") or "").strip()]
             self.sync_priority_state(touched_names)
             bad_names = sorted({str(item.get("name") or "").strip() for item in ret if item.get("invalid_quota") and str(item.get("name") or "").strip()})
-            priority_result = self._apply_priority_to_names(bad_names) if bad_names else {"updated": 0, "errors": []}
+            priority_result = self._apply_priority_to_names(bad_names) if bad_names else {"updated": 0, "errors": [], "ok_names": []}
+            repair_result = self._repair_quota_priority_drift(
+                limit=max(int(limit or 0), 200),
+                exclude_names=bad_names,
+                source="frontier_quota_repair",
+            )
             self._progress_set_extra(**self._live_counts())
-            message = f"前沿额度检测完成: 检测={len(ret)} 耗尽={len(bad_names)} priority更新={int(priority_result.get('updated') or 0)}"
+            updated_total = int(priority_result.get("updated") or 0) + int(repair_result.get("updated") or 0)
+            repaired_only = int(repair_result.get("updated") or 0)
+            message = (
+                f"前沿额度检测完成: 检测={len(ret)} 耗尽={len(bad_names)} "
+                f"priority更新={updated_total}"
+                + (f" 补写={repaired_only}" if repaired_only > 0 else "")
+            )
             self._progress_finish(message)
             return {
                 "selected": len(names),
                 "checked": len(ret),
                 "invalid_quota": len(bad_names),
-                "priority_updated": int(priority_result.get("updated") or 0),
+                "priority_updated": updated_total,
+                "priority_repaired": repaired_only,
                 "groups": sorted({str(item.get('priority_group') or '') for item in candidates_meta if item.get('priority_group')}),
                 "message": message,
-                "errors": list(priority_result.get("errors") or []),
+                "errors": list(priority_result.get("errors") or []) + list(repair_result.get("errors") or []),
             }
         except Exception as exc:
             self._progress_finish(f"前沿额度检测失败: {exc}")
@@ -3132,11 +3189,15 @@ class PanelState:
 
     def _apply_quota_priority_silent(self, names, source="quota_priority_sync"):
         selected = _names(names)
-        if not selected:
-            return 0
-        self.sync_priority_state(selected)
-        result = self._apply_priority_to_names(selected)
-        ok_names = list(result.get("ok_names") or [])
+        if selected:
+            self.sync_priority_state(selected)
+        result = self._apply_priority_to_names(selected) if selected else {"updated": 0, "ok_names": [], "errors": []}
+        repair_result = self._repair_quota_priority_drift(
+            limit=max(len(selected), 200),
+            exclude_names=selected,
+            source=f"{source}_repair",
+        )
+        ok_names = list(result.get("ok_names") or []) + list(repair_result.get("ok_names") or [])
         if ok_names:
             self._db_append_events(
                 [
@@ -3152,7 +3213,7 @@ class PanelState:
                     for name in ok_names
                 ]
             )
-        return int(result.get("updated") or 0)
+        return int(result.get("updated") or 0) + int(repair_result.get("updated") or 0)
 
     # ── auto patrol ──────────────────────────────────────────────
 

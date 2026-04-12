@@ -320,10 +320,26 @@ class CredentialDB:
                         priority_group = CASE WHEN excluded.priority_group <> '' THEN excluded.priority_group ELSE credential_state.priority_group END,
                         first_seen_at = CASE WHEN credential_state.first_seen_at > 0 THEN credential_state.first_seen_at ELSE excluded.first_seen_at END,
                         last_seen_at = CASE WHEN excluded.present_remote = 1 THEN excluded.last_seen_at ELSE credential_state.last_seen_at END,
-                        last_state_sync_at = COALESCE(excluded.last_state_sync_at, credential_state.last_state_sync_at),
-                        last_401_check_at = COALESCE(excluded.last_401_check_at, credential_state.last_401_check_at),
-                        last_quota_check_at = COALESCE(excluded.last_quota_check_at, credential_state.last_quota_check_at),
-                        last_priority_applied_at = COALESCE(excluded.last_priority_applied_at, credential_state.last_priority_applied_at),
+                        last_state_sync_at = CASE
+                            WHEN excluded.last_state_sync_at > 0
+                                THEN excluded.last_state_sync_at
+                            ELSE credential_state.last_state_sync_at
+                        END,
+                        last_401_check_at = CASE
+                            WHEN excluded.last_401_check_at > 0
+                                THEN excluded.last_401_check_at
+                            ELSE credential_state.last_401_check_at
+                        END,
+                        last_quota_check_at = CASE
+                            WHEN excluded.last_quota_check_at > 0
+                                THEN excluded.last_quota_check_at
+                            ELSE credential_state.last_quota_check_at
+                        END,
+                        last_priority_applied_at = CASE
+                            WHEN excluded.last_priority_applied_at > 0
+                                THEN excluded.last_priority_applied_at
+                            ELSE credential_state.last_priority_applied_at
+                        END,
                         created_at = CASE WHEN credential_state.created_at > 0 THEN credential_state.created_at ELSE excluded.created_at END,
                         updated_at = excluded.updated_at
                     """,
@@ -426,7 +442,11 @@ class CredentialDB:
                     priority_current = COALESCE(excluded.priority_current, credential_state.priority_current),
                     priority_desired = COALESCE(excluded.priority_desired, credential_state.priority_desired),
                     priority_group = CASE WHEN excluded.priority_group <> '' THEN excluded.priority_group ELSE credential_state.priority_group END,
-                    last_priority_applied_at = COALESCE(excluded.last_priority_applied_at, credential_state.last_priority_applied_at),
+                    last_priority_applied_at = CASE
+                        WHEN excluded.last_priority_applied_at > 0
+                            THEN excluded.last_priority_applied_at
+                        ELSE credential_state.last_priority_applied_at
+                    END,
                     updated_at = excluded.updated_at
                 """,
                 prepared,
@@ -676,6 +696,32 @@ class CredentialDB:
                 LIMIT ?
                 """,
                 [*args, *chosen_priorities, limit],
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def quota_priority_drift_candidates(self, panel_id: str, limit: int = 200) -> List[dict]:
+        panel_id = str(panel_id or "").strip()
+        limit = max(1, int(limit or 200))
+        if not panel_id:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT panel_id, name, account, priority_group, priority_desired,
+                       priority_current, reset_at, last_quota_check_at, last_priority_applied_at
+                FROM credential_state
+                WHERE panel_id = ?
+                  AND present_remote = 1
+                  AND invalid_401 = 0
+                  AND quota_exhausted = 1
+                  AND priority_desired IS NOT NULL
+                  AND (priority_current IS NULL OR priority_current <> priority_desired)
+                ORDER BY COALESCE(last_quota_check_at, 0) DESC,
+                         COALESCE(last_priority_applied_at, 0) ASC,
+                         name ASC
+                LIMIT ?
+                """,
+                (panel_id, limit),
             ).fetchall()
         return [dict(row) for row in rows]
 
