@@ -161,6 +161,7 @@ def _first_header_value(headers, *names):
 
 def classify_401_response(api_call_data):
     data = as_json_obj(api_call_data)
+    status_code = data.get("status_code")
     headers = data.get("header") if isinstance(data.get("header"), dict) else {}
     body = as_json_obj(data.get("body"))
     if not body:
@@ -183,15 +184,19 @@ def classify_401_response(api_call_data):
     err_type = str(err.get("type") or "").strip()
     merged = " ".join(part.lower() for part in (code, err_type, message) if part)
 
-    credential_tokens = (
+    expired_tokens = (
         "token_expired",
         "expired",
+        "session_expired",
+    )
+    invalid_session_tokens = (
         "invalid_token",
         "invalid_session",
-        "session_expired",
         "session_invalid",
         "session revoked",
         "refresh_token",
+    )
+    login_required_tokens = (
         "login_required",
         "sign in again",
         "signing in again",
@@ -201,6 +206,9 @@ def classify_401_response(api_call_data):
     deactivated_tokens = (
         "deactivated",
         "deactive",
+        "deactivated_workspace",
+        "workspace_deactivated",
+        "workspace disabled",
         "account_disabled",
         "account_deactivated",
         "workspace_user_disabled",
@@ -212,10 +220,16 @@ def classify_401_response(api_call_data):
     label = "其他401"
     if any(token in merged for token in deactivated_tokens):
         kind = "deactivated"
-        label = "账号停用"
-    elif any(token in merged for token in credential_tokens):
+        label = "工作空间停用" if int(status_code or 0) == 402 else "账号停用"
+    elif any(token in merged for token in expired_tokens):
+        kind = "token_expired"
+        label = "凭证过期"
+    elif any(token in merged for token in invalid_session_tokens):
+        kind = "invalid_session"
+        label = "会话失效"
+    elif any(token in merged for token in login_required_tokens):
         kind = "credential_issue"
-        label = "凭证失效"
+        label = "登录失效"
 
     return {
         "kind": kind,
@@ -436,9 +450,9 @@ async def probe_accounts(
                         if sc == 401 and attempt < retries:
                             continue
 
-                        result["invalid_401"] = (sc == 401)
+                        reason = classify_401_response(data) if sc in (401, 402) else {}
+                        result["invalid_401"] = (sc == 401) or (sc == 402 and str(reason.get("kind") or "") == "deactivated")
                         if result["invalid_401"]:
-                            reason = classify_401_response(data)
                             result["invalid_401_kind"] = str(reason.get("kind") or "")
                             result["invalid_401_label"] = str(reason.get("label") or "")
                             result["invalid_401_code"] = str(reason.get("code") or "")

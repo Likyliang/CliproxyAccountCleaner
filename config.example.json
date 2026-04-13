@@ -35,6 +35,8 @@
   "auto_enabled": false,
   "auto_interval_minutes": 30,
   "auto_action_401": "停用",
+  "auto_401_actionable_reason_kinds": ["token_expired", "invalid_session", "deactivated"],
+  "auto_401_unknown_threshold": 2,
   "auto_action_quota": "关闭",
   "auto_keep_active_count": 0,
   "auto_allow_scan_closed": false,
