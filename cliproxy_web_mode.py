@@ -175,8 +175,8 @@ QUOTA_CHECKS_DISABLED_SHORT = "额度检查已暂停"
 DEFAULT_AUTO_QUOTA_CHECK_INTERVAL_MINUTES = 1440
 AUTO_BIG_PATROL_HOUR = 3
 AUTO_BIG_PATROL_MINUTE = 30
-AUTO_FRONTIER_QUOTA_INTERVAL_SECONDS = 90 * 60
-AUTO_FRONTIER_QUOTA_LIMIT = 100
+AUTO_FRONTIER_QUOTA_INTERVAL_SECONDS = 30 * 60
+AUTO_FRONTIER_QUOTA_LIMIT = 10
 PRIORITY_DATE_FMT = "%Y-%m-%d %H:%M"
 PRIORITY_DAY_BUCKETS = tuple(f"d{i}" for i in range(7))
 PRIORITY_DAY_BASE = 10_000_000
@@ -1502,7 +1502,7 @@ class PanelState:
             )
         return result
 
-    def frontier_quota_check(self, limit=100):
+    def frontier_quota_check(self, limit=AUTO_FRONTIER_QUOTA_LIMIT):
         if not self.rows:
             self.refresh()
         self.sync_priority_state()
@@ -4562,7 +4562,7 @@ class WebState:
             self._clear_active_panel()
         return {"checked": checked, "invalid_401": invalid_401, "invalid_quota": invalid_quota, "quota_disabled": quota_disabled}
 
-    def frontier_quota_check(self, limit=100, panel_id=None):
+    def frontier_quota_check(self, limit=AUTO_FRONTIER_QUOTA_LIMIT, panel_id=None):
         panels = self._select_target_panels({}, allow_all=not bool(panel_id), panel_id=panel_id)
         if not panels:
             return {"selected": 0, "checked": 0, "invalid_quota": 0, "priority_updated": 0, "error_count": 0}
@@ -5546,7 +5546,7 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 <div class="field s4" style="display:none"><label><input id="auto_allow_closed_scan" type="checkbox" style="width:auto;height:auto">不足时允许从已关闭账号补齐</label></div>
 <div class="field s4"><label><input id="auto_recover_quota_reset" type="checkbox" style="width:auto;height:auto">额度重置后自动尝试恢复</label></div>
 <div class="s4" style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="btnManualPatrol">立即执行一轮</button><button class="btn" id="btnAutoStart">启动自动调度</button><button class="btn" id="btnAutoStop">停止</button></div>
-</div><div class="note" style="color:#a45a18">自动调度已改为固定节拍：东八区每日 03:30 执行一次大巡检（401 + 全量额度检测），401 巡检每 120 分钟一次，前沿额度检测每 2 小时一次；到达 reset 时间后，再单独执行“到点恢复检查”。</div><div class="note" id="autoLine">自动调度状态: 未启动</div></div>
+</div><div class="note" style="color:#a45a18">自动调度已改为固定节拍：东八区每日 03:30 执行一次大巡检（401 + 全量额度检测），401 巡检每 120 分钟一次，前沿额度检测每 30 分钟一次、只检查优先级最高的前 10 个账号；到达 reset 时间后，再单独执行“到点恢复检查”。</div><div class="note" id="autoLine">自动调度状态: 未启动</div></div>
 </div>
 <div class="section section-anchor" id="taskStackSection"><div class="title">自动任务栈</div>
 <div class="task-stack-grid" id="taskStackGrid"></div>
@@ -5585,7 +5585,7 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 2. 双击表格行可勾选/取消；也可以用全选按钮。
 3. 本页的优先级、额度低层、恢复检查都以本地状态库为准，不再只看临时页面行状态。
 4. 每日大巡检固定在东八区 03:30 执行，负责 401 + 全量额度检测与后续处理。
-5. 前沿额度检测：每 2 小时自动执行一次，只检查最高优先级窗口中的账号；命中额度耗尽后不会停用，而是下调 priority。
+5. 前沿额度检测：每 30 分钟自动执行一次，只检查最高优先级窗口中的前 10 个账号；命中额度耗尽后不会停用，而是下调 priority。
 6. 到点恢复检查：只复查已知额度低层、且 reset 时间已到的账号；恢复后自动回到正常优先级层。
 7. 账号动作支持关闭、恢复、加入/移出备用、永久删除。
 8. 自动调度不再做活跃池补位或自动池管理；额度部分改成“记录 + 下调 priority + 到点重检”。
@@ -5608,7 +5608,7 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 <div class="field s3" style="display:none"><label>活跃目标数</label><input id="panelEditAutoTarget" type="number" min="0"></div>
 <div class="field s6" style="display:none"><label><input id="panelEditAutoAllowClosed" type="checkbox" style="width:auto;height:auto">不足时允许从已关闭账号补齐</label></div>
 <div class="field s6" style="display:none"><label><input id="panelEditAutoRecoverQuota" type="checkbox" style="width:auto;height:auto">额度重置后自动尝试恢复</label></div>
-<div class="field s6 note" style="color:#a45a18">当前工作区的自动调度固定为：东八区每日 03:30 大巡检、每 2 小时前沿额度检测，并保留到点恢复检查。</div>
+<div class="field s6 note" style="color:#a45a18">当前工作区的自动调度固定为：东八区每日 03:30 大巡检、每 30 分钟前沿额度检测（前 10 个），并保留到点恢复检查。</div>
 </div>
 <div class="err" id="panelEditorErr"></div>
 <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn soft" id="btnPanelEditorCancel" type="button">取消</button><button class="btn" id="btnPanelEditorSave" type="button">保存工作区</button></div>
@@ -5677,7 +5677,7 @@ function scheduleForPanel(panelId){const panels=(AUTO_SCHEDULE&&AUTO_SCHEDULE.pa
 function nextRunKindLabel(kind){return({auto_check_401:"401检测",daily_big_patrol:"大巡检",frontier_quota:"前沿额度检测",quota_recovery:"到点恢复检查",big_patrol:"大巡检",frontier_quota_check:"前沿额度检测"}[String(kind||"")]||"自动任务")}
 function scheduleTaskStack(schedule){const items=Array.isArray(schedule&&schedule.task_stack)?schedule.task_stack.filter(item=>Number(item&&item.at||0)>0):[];if(items.length)return items.slice().sort((a,b)=>Number(a.at||0)-Number(b.at||0));const fallback=[];if(Number(schedule&&schedule.next_401_run_at||0)>0)fallback.push({kind:"auto_check_401",at:Number(schedule.next_401_run_at||0)});if(Number(schedule&&schedule.next_recovery_at||0)>0)fallback.push({kind:"quota_recovery",at:Number(schedule.next_recovery_at||0)});if(Number(schedule&&schedule.next_frontier_run_at||0)>0)fallback.push({kind:"frontier_quota",at:Number(schedule.next_frontier_run_at||0)});if(Number(schedule&&schedule.next_big_patrol_at||0)>0)fallback.push({kind:"big_patrol",at:Number(schedule.next_big_patrol_at||0)});return fallback.sort((a,b)=>Number(a.at||0)-Number(b.at||0))}
 function allScheduledTasks(){const panels=configuredPanels();const out=[];for(const panel of panels){const schedule=scheduleForPanel(panel.id);for(const item of scheduleTaskStack(schedule)){out.push({panel_id:panel.id,panel_name:panel.name||panel.id,kind:String(item.kind||""),at:Number(item.at||0)})}}return out.filter(item=>item.at>0).sort((a,b)=>a.at-b.at)}
-function panelAutoSummary(panel,cfg=FULL_CONFIG){const view=panelView(panel,cfg);const auto401=view.auto_401_action==="close"?"401停用核查":(view.auto_401_action==="mark"?"401仅标记":"401删除");const recoverText=view.auto_recover_quota_reset?"到点恢复":"仅手动恢复";const check401Every=Math.max(1,Number(view.auto_check_interval_minutes||120)||120);return`每日 03:30 大巡检 · 401每 ${check401Every} 分钟 · 前沿额度每 2 小时 · ${auto401} · ${recoverText}`}
+function panelAutoSummary(panel,cfg=FULL_CONFIG){const view=panelView(panel,cfg);const auto401=view.auto_401_action==="close"?"401停用核查":(view.auto_401_action==="mark"?"401仅标记":"401删除");const recoverText=view.auto_recover_quota_reset?"到点恢复":"仅手动恢复";const check401Every=Math.max(1,Number(view.auto_check_interval_minutes||120)||120);return`每日 03:30 大巡检 · 401每 ${check401Every} 分钟 · 前沿额度每 30 分钟(前10) · ${auto401} · ${recoverText}`}
 function buildAutoSettingsMessage(panelId){const cfg=FULL_CONFIG;const panels=configuredPanels(cfg);const panel=panels.find(p=>p.id===panelId)||currentPanel(cfg);if(panel){const schedule=scheduleForPanel(panel.id);const summary=panelAutoSummary(panel,cfg);const nextText=Number(schedule.next_run_at||0)>0?`${nextRunKindLabel(schedule.next_run_kind)}将于 ${formatTs(schedule.next_run_at)} 执行`:"自动调度下次启动后按固定节拍执行";if(AUTO_SCHEDULE&&AUTO_SCHEDULE.running)return`已保存「${panel.name}」自动调度设置：${summary}。${nextText}。`;return`已保存「${panel.name}」自动调度设置：${summary}。`}const rootSummary=panelAutoSummary(null,cfg);const rootSchedule=Object.values((AUTO_SCHEDULE&&AUTO_SCHEDULE.panels)||{}).find(item=>Number((item&&item.next_run_at)||0)>0)||Object.values((AUTO_SCHEDULE&&AUTO_SCHEDULE.panels)||{})[0]||{next_run_at:0};const nextText=Number(rootSchedule.next_run_at||0)>0?`${nextRunKindLabel(rootSchedule.next_run_kind)}将于 ${formatTs(rootSchedule.next_run_at)} 执行`:"自动调度下次启动后按固定节拍执行";if(AUTO_SCHEDULE&&AUTO_SCHEDULE.running)return`已保存当前工作区自动调度设置：${rootSummary}。${nextText}。`;return`已保存当前工作区自动调度设置：${rootSummary}。`}
 function renderPanelTabs(){const wrap=document.getElementById("panelTabs");const bar=document.getElementById("panelBar");const panels=configuredPanels();if(!panels.length){wrap.innerHTML='<span class="note">当前为单面板模式</span>';bar.style.display="block";document.getElementById("panelScopeLine").textContent="当前为单面板工作区。点击下方“新增面板”后即可切换为多面板管理。";return}const current=currentPanel();wrap.innerHTML=panels.map(p=>`<button class="paneltab${current&&p.id===current.id?" active":""}" data-panel-id="${esc(p.id)}">${esc(p.name||p.id)}</button>`).join("");document.getElementById("panelScopeLine").textContent=`当前工作区: ${(current&&current.name)||"-"}。手动操作只作用这个面板；自动调度仍会按所有启用面板执行。`}
 function renderPanelManager(){const list=document.getElementById("panelManagerList");const summary=document.getElementById("panelManagerSummary");const hint=document.getElementById("panelManagerHint");if(!list)return;const panels=configuredPanels();const current=currentPanel();if(!panels.length){const root=rootPanelDraft(FULL_CONFIG);list.innerHTML=`<div class="panel-manager-empty">当前还是单面板模式。你可以继续直接使用当前连接，也可以点击右上角“新增面板”，把它切换成更直观的多面板工作区管理。<br>当前连接: <b>${esc(shortUrl(root.base_url))}</b></div>`;if(summary)summary.textContent="当前为单面板模式，暂未创建独立工作区卡片。";if(hint)hint.textContent="创建第一个面板后，这里会显示卡片式工作区管理；高级设置仍然只编辑当前工作区。";return}list.innerHTML=panels.map(p=>{const currentMark=current&&p.id===current.id;const enabled=p.enabled!==false;const schedule=scheduleForPanel(p.id);const stack=scheduleTaskStack(schedule);const scheduleHtml=stack.length?stack.slice(0,3).map((item,idx)=>`<div class="panel-schedule-item"><div class="panel-schedule-order">#${idx+1}</div><div><div class="panel-schedule-kind">${esc(nextRunKindLabel(item.kind))}</div><div class="panel-schedule-time">${esc(formatTs(item.at))} · ${esc(formatRemaining(item.at))}</div></div></div>`).join(""):`<div class="panel-schedule-item"><div class="panel-schedule-order">#-</div><div><div class="panel-schedule-kind">暂无排队任务</div><div class="panel-schedule-time">${enabled?"等待调度器计算":"当前面板已停用"}</div></div></div>`;const meta=[];meta.push(panelAutoSummary(p));meta.push(enabled?"自动调度可用":"已停用，不参与自动调度");return`<div class="panel-card${currentMark?" active":""}${enabled?"":" disabled"}" data-panel-id="${esc(p.id)}"><div class="panel-card-top"><div><div class="panel-card-title">${esc(p.name||p.id)}</div><div class="panel-badges"><span class="panel-badge${currentMark?" active":""}">${currentMark?"当前工作区":"可切换工作区"}</span><span class="panel-badge ${enabled?"ok":"off"}">${enabled?"已启用":"已停用"}</span></div></div><label class="panel-toggle"><input type="checkbox" data-panel-toggle="enabled" data-panel-id="${esc(p.id)}" ${enabled?"checked":""}>启用</label></div><div class="panel-card-url">${esc(shortUrl(p.base_url))}</div><div class="panel-card-schedule">${scheduleHtml}</div><div class="panel-card-meta">${esc(meta.join(" · "))}</div><div class="panel-card-actions"><button class="btn soft" data-panel-action="switch" data-panel-id="${esc(p.id)}">进入工作区</button><button class="btn soft" data-panel-action="edit" data-panel-id="${esc(p.id)}">编辑设置</button><button class="btn soft" data-panel-action="duplicate" data-panel-id="${esc(p.id)}">复制</button><button class="btn danger" data-panel-action="delete" data-panel-id="${esc(p.id)}">删除</button></div></div>`}).join("");const enabledCount=panels.filter(p=>p.enabled!==false).length;if(summary)summary.textContent=`共 ${panels.length} 个工作区，已启用 ${enabledCount} 个${current?`，当前为 ${current.name}`:""}`;if(hint)hint.textContent="每张卡片都会展示最近 3 条排队中的自动任务；直接点“编辑设置”即可修改 401 策略或恢复策略。"}
