@@ -33,7 +33,7 @@
   "quota_threshold": 99,
   "token": "你的CPA密码",
   "auto_enabled": false,
-  "auto_interval_minutes": 30,
+  "auto_interval_minutes": 120,
   "auto_action_401": "停用",
   "auto_401_actionable_reason_kinds": ["token_expired", "invalid_session", "deactivated"],
   "auto_401_unknown_threshold": 2,
