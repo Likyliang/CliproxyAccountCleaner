@@ -40,10 +40,12 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 DAY_BUCKETS = tuple(f"d{i}" for i in range(7))
 PRIORITY_GROUP_ORDER = list(DAY_BUCKETS) + ["reset_at_missing", "quota_exhausted", "invalid_401"]
 PRIORITY_GROUP_RANK = {group: index for index, group in enumerate(PRIORITY_GROUP_ORDER)}
-HEALTHY_DAY_BASE = 1_000_000
-HEALTHY_DAY_STEP = 10_000
+HEALTHY_DAY_BASE = 10_000_000
+HEALTHY_DAY_STEP = 100_000
 RESET_MISSING_PRIORITY = HEALTHY_DAY_BASE - (len(DAY_BUCKETS) * HEALTHY_DAY_STEP)
 QUOTA_PRIORITY = RESET_MISSING_PRIORITY - HEALTHY_DAY_STEP
+PRIORITY_DETAIL_MAX_OFFSET = HEALTHY_DAY_STEP - 1
+SECONDS_PER_DAY = 24 * 60 * 60
 
 
 class SyncError(RuntimeError):
@@ -67,6 +69,7 @@ class CredentialPlan:
     reason: str
     priority_group: str = ""
     row_key: str = ""
+    priority_bias: int = 0
 
     @property
     def needs_priority_update(self) -> bool:
@@ -160,6 +163,71 @@ def priority_for_group(group: str) -> int:
     if group == "quota_exhausted":
         return QUOTA_PRIORITY
     return 0
+
+
+def priority_group_from_value(value: Optional[int]) -> str:
+    try:
+        desired = int(value if value is not None else 0)
+    except Exception:
+        return ""
+    for bucket in DAY_BUCKETS:
+        ceiling = priority_for_group(bucket)
+        floor = ceiling - PRIORITY_DETAIL_MAX_OFFSET
+        if floor <= desired <= ceiling:
+            return bucket
+    if desired == RESET_MISSING_PRIORITY:
+        return "reset_at_missing"
+    if desired == QUOTA_PRIORITY:
+        return "quota_exhausted"
+    return ""
+
+
+def normalize_priority_biases(value) -> Dict[str, int]:
+    if not isinstance(value, dict):
+        return {}
+    out: Dict[str, int] = {}
+    for raw_key, raw_value in value.items():
+        key = str(raw_key or "").strip()
+        if not key:
+            continue
+        try:
+            bias = int(raw_value)
+        except Exception:
+            continue
+        out[key] = max(-PRIORITY_DETAIL_MAX_OFFSET, min(PRIORITY_DETAIL_MAX_OFFSET, bias))
+    return out
+
+
+def resolve_priority_bias(bias_map: Dict[str, int], name: str, account: str) -> int:
+    for key in (str(name or "").strip(), str(account or "").strip()):
+        if key and key in bias_map:
+            return int(bias_map[key])
+    return 0
+
+
+def priority_offset_from_reset_at(reset_at: Optional[int]) -> int:
+    if reset_at is None:
+        return 0
+    try:
+        target_dt = datetime.fromtimestamp(int(reset_at), SHANGHAI_TZ)
+    except Exception:
+        return 0
+    seconds_of_day = (
+        target_dt.hour * 3600
+        + target_dt.minute * 60
+        + target_dt.second
+    )
+    scaled = int((seconds_of_day * PRIORITY_DETAIL_MAX_OFFSET) / max(1, SECONDS_PER_DAY - 1))
+    return max(0, min(PRIORITY_DETAIL_MAX_OFFSET, scaled))
+
+
+def detailed_priority_for_group(group: str, reset_at: Optional[int], bias: int = 0) -> int:
+    base = priority_for_group(group)
+    if group not in DAY_BUCKETS or reset_at is None:
+        return base
+    offset = priority_offset_from_reset_at(reset_at) - int(bias or 0)
+    offset = max(0, min(PRIORITY_DETAIL_MAX_OFFSET, offset))
+    return base - offset
 
 
 def reset_day_bucket(reset_at: Optional[int], now_dt: Optional[datetime] = None) -> Optional[str]:
@@ -405,7 +473,11 @@ def assign_priorities(records: List[CredentialPlan]) -> None:
             item.priority_group = "quota_exhausted"
         else:
             item.priority_group = "invalid_401"
-        item.desired_priority = priority_for_group(item.priority_group)
+        item.desired_priority = detailed_priority_for_group(
+            item.priority_group,
+            item.current_reset_at,
+            bias=item.priority_bias,
+        )
 
 
 def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple[List[CredentialPlan], dict]:
@@ -421,14 +493,18 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
     review_401 = load_review_401(DATA_DIR / "review_401.json")
     disabled_reasons = load_disabled_reasons(DATA_DIR / "disabled_reasons.json")
 
+    root_priority_biases = normalize_priority_biases(config.get("priority_biases"))
     panel_defs = {}
     for panel in (config.get("panels") or []):
         panel_id = str(panel.get("id") or "").strip()
         if panel_id:
+            panel_priority_biases = dict(root_priority_biases)
+            panel_priority_biases.update(normalize_priority_biases(panel.get("priority_biases")))
             panel_defs[panel_id] = {
                 "name": str(panel.get("name") or panel_id).strip(),
                 "base_url": str(panel.get("base_url") or "").strip(),
                 "token": str(panel.get("token") or panel.get("cpa_password") or "").strip(),
+                "priority_biases": panel_priority_biases,
             }
 
     panel_clients = {
@@ -462,6 +538,11 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
             desired_disabled = current_disabled
         raw_priority = None
         # Current priority is read lazily later; leave placeholder for now.
+        priority_bias = resolve_priority_bias(
+            panel_defs[panel_id].get("priority_biases") or {},
+            name,
+            str(row.get("account") or "").strip(),
+        )
         plans_by_panel[panel_id].append(
             CredentialPlan(
                 panel_id=panel_id,
@@ -479,6 +560,7 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
                 reason=reason,
                 priority_group="",
                 row_key=str(row.get("row_key") or "").strip(),
+                priority_bias=priority_bias,
             )
         )
 
@@ -590,6 +672,9 @@ def apply_plan(config: dict, cpamanager_base: str, plan: List[CredentialPlan], o
                     "name": item.name,
                     "account": item.account,
                     "classification": item.classification,
+                    "priority_group": item.priority_group,
+                    "reset_at": item.current_reset_at,
+                    "priority_bias": item.priority_bias,
                     "reason": item.reason,
                     "backup_file": str(backup_path),
                     "backup_sha256": sha256_text(raw_text),
@@ -674,6 +759,7 @@ def print_plan(plan: List[CredentialPlan], summary: dict, only_panel: Optional[s
                 "desired_priority": item.desired_priority,
                 "reset_at": item.current_reset_at,
                 "reset_day": format_reset_day(item.current_reset_at),
+                "priority_bias": item.priority_bias,
                 "reason": item.reason,
             }
         )

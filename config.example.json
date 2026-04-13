@@ -41,6 +41,10 @@
   "auto_keep_active_count": 0,
   "auto_allow_scan_closed": false,
   "auto_recover_quota_reset": false,
+  "priority_biases": {
+    "example-account@example.com": 5000,
+    "example-auth-file.json": -2000
+  },
   "standby_output": "standby_accounts.json",
   "weekly_quota_threshold": 99,
   "primary_quota_threshold": 99,

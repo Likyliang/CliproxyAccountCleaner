@@ -269,6 +269,8 @@ def apply_once(config_path: Path, cpamanager_base: str, only_panel: Optional[str
                     "account": item.account,
                     "classification": item.classification,
                     "priority_group": item.priority_group,
+                    "reset_at": item.current_reset_at,
+                    "priority_bias": item.priority_bias,
                     "current_disabled": item.current_disabled,
                     "desired_disabled": item.desired_disabled,
                     "current_priority": item.current_priority,

@@ -691,6 +691,7 @@ class CredentialDB:
                 {where}
                   AND priority_desired IN ({placeholders})
                 ORDER BY priority_desired DESC,
+                         COALESCE(reset_at, 0) ASC,
                          COALESCE(last_quota_check_at, 0) ASC,
                          name ASC
                 LIMIT ?

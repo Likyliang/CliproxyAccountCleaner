@@ -179,13 +179,15 @@ AUTO_FRONTIER_QUOTA_INTERVAL_SECONDS = 90 * 60
 AUTO_FRONTIER_QUOTA_LIMIT = 100
 PRIORITY_DATE_FMT = "%Y-%m-%d %H:%M"
 PRIORITY_DAY_BUCKETS = tuple(f"d{i}" for i in range(7))
-PRIORITY_DAY_BASE = 1_000_000
-PRIORITY_DAY_STEP = 10_000
+PRIORITY_DAY_BASE = 10_000_000
+PRIORITY_DAY_STEP = 100_000
 PRIORITY_RESET_MISSING = PRIORITY_DAY_BASE - (len(PRIORITY_DAY_BUCKETS) * PRIORITY_DAY_STEP)
 PRIORITY_QUOTA = PRIORITY_RESET_MISSING - PRIORITY_DAY_STEP
 PRIORITY_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_AUTO_401_ACTIONABLE_REASON_KINDS = ("token_expired", "invalid_session", "deactivated")
 DEFAULT_AUTO_401_UNKNOWN_THRESHOLD = 2
+PRIORITY_DETAIL_MAX_OFFSET = PRIORITY_DAY_STEP - 1
+SECONDS_PER_DAY = 24 * 60 * 60
 
 
 def _now_ts():
@@ -227,10 +229,66 @@ def _priority_group_from_reset_at(reset_at, now_ts=None):
     return PRIORITY_DAY_BUCKETS[bucket_index]
 
 
-def _priority_value_for_group(group):
+def _priority_bias_map(value):
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for raw_key, raw_value in value.items():
+        key = str(raw_key or "").strip()
+        if not key:
+            continue
+        try:
+            bias = int(raw_value)
+        except Exception:
+            continue
+        out[key] = max(-PRIORITY_DETAIL_MAX_OFFSET, min(PRIORITY_DETAIL_MAX_OFFSET, bias))
+    return out
+
+
+def _priority_bias_for_name_account(value, name="", account=""):
+    bias_map = _priority_bias_map(value)
+    for key in (str(name or "").strip(), str(account or "").strip()):
+        if key and key in bias_map:
+            return int(bias_map[key])
+    return 0
+
+
+def _priority_offset_from_reset_at(reset_at):
+    try:
+        target_dt = datetime.fromtimestamp(int(reset_at or 0), PRIORITY_SHANGHAI_TZ)
+    except Exception:
+        return 0
+    seconds_of_day = target_dt.hour * 3600 + target_dt.minute * 60 + target_dt.second
+    scaled = int((seconds_of_day * PRIORITY_DETAIL_MAX_OFFSET) / max(1, SECONDS_PER_DAY - 1))
+    return max(0, min(PRIORITY_DETAIL_MAX_OFFSET, scaled))
+
+
+def _priority_group_from_value(value):
+    try:
+        desired = int(value if value is not None else 0)
+    except Exception:
+        return ""
+    for bucket in PRIORITY_DAY_BUCKETS:
+        ceiling = _priority_value_for_group(bucket)
+        floor = ceiling - PRIORITY_DETAIL_MAX_OFFSET
+        if floor <= desired <= ceiling:
+            return bucket
+    if desired == PRIORITY_RESET_MISSING:
+        return "reset_at_missing"
+    if desired == PRIORITY_QUOTA:
+        return "quota_exhausted"
+    return ""
+
+
+def _priority_value_for_group(group, reset_at=None, bias=0):
     key = str(group or "").strip()
     if key in PRIORITY_DAY_BUCKETS:
-        return PRIORITY_DAY_BASE - (PRIORITY_DAY_BUCKETS.index(key) * PRIORITY_DAY_STEP)
+        base = PRIORITY_DAY_BASE - (PRIORITY_DAY_BUCKETS.index(key) * PRIORITY_DAY_STEP)
+        if reset_at:
+            offset = _priority_offset_from_reset_at(reset_at) - int(bias or 0)
+            offset = max(0, min(PRIORITY_DETAIL_MAX_OFFSET, offset))
+            return base - offset
+        return base
     if key == "reset_at_missing":
         return PRIORITY_RESET_MISSING
     if key == "quota_exhausted":
@@ -1152,10 +1210,7 @@ class PanelState:
             return "quota_exhausted"
         if desired_priority == PRIORITY_RESET_MISSING:
             return "reset_at_missing"
-        for bucket in PRIORITY_DAY_BUCKETS:
-            if desired_priority == _priority_value_for_group(bucket):
-                return bucket
-        return ""
+        return _priority_group_from_value(desired_priority)
 
     def _manifest_priority_entries(self, payload, panel_id):
         entries = []
@@ -1253,6 +1308,7 @@ class PanelState:
         db_map = self.credential_db.state_map(panel_id, names)
         selected = set(_names(names))
         now_ts = _now_ts()
+        bias_map = _priority_bias_map(self.conf.get("priority_biases"))
         records = []
         with self.lock:
             for row in self.rows:
@@ -1279,13 +1335,18 @@ class PanelState:
                     priority_group = _priority_group_from_reset_at(reset_at, now_ts=now_ts)
                 elif existing_group in PRIORITY_DAY_BUCKETS:
                     priority_group = existing_group
+                priority_bias = _priority_bias_for_name_account(
+                    bias_map,
+                    name=name,
+                    account=str(row.get("account") or "").strip(),
+                )
                 records.append(
                     {
                         "panel_id": panel_id,
                         "panel_name": panel_name,
                         "name": name,
                         "priority_current": self._row_priority_value(row) if self._row_priority_value(row) is not None else db_row.get("priority_current"),
-                        "priority_desired": _priority_value_for_group(priority_group),
+                        "priority_desired": _priority_value_for_group(priority_group, reset_at=reset_at, bias=priority_bias),
                         "priority_group": priority_group,
                         "last_priority_applied_at": db_row.get("last_priority_applied_at"),
                     }
