@@ -87,6 +87,8 @@ class CredentialDB:
                     used_percent REAL,
                     primary_used_percent REAL,
                     individual_used_percent REAL,
+                    primary_reset_at INTEGER NOT NULL DEFAULT 0,
+                    individual_reset_at INTEGER NOT NULL DEFAULT 0,
                     quota_source TEXT NOT NULL DEFAULT '',
                     reset_at INTEGER NOT NULL DEFAULT 0,
                     check_error TEXT NOT NULL DEFAULT '',
@@ -134,6 +136,14 @@ class CredentialDB:
                     ON credential_events(panel_id, name, created_at);
                 """
             )
+            columns = {
+                str(row["name"]): True
+                for row in self._conn.execute("PRAGMA table_info(credential_state)").fetchall()
+            }
+            if "primary_reset_at" not in columns:
+                self._conn.execute("ALTER TABLE credential_state ADD COLUMN primary_reset_at INTEGER NOT NULL DEFAULT 0")
+            if "individual_reset_at" not in columns:
+                self._conn.execute("ALTER TABLE credential_state ADD COLUMN individual_reset_at INTEGER NOT NULL DEFAULT 0")
             self._conn.execute(
                 """
                 INSERT INTO db_meta(key, value)
@@ -186,6 +196,8 @@ class CredentialDB:
             "used_percent": self._to_float(record.get("used_percent")),
             "primary_used_percent": self._to_float(record.get("primary_used_percent")),
             "individual_used_percent": self._to_float(record.get("individual_used_percent")),
+            "primary_reset_at": self._to_int(record.get("primary_reset_at"), 0),
+            "individual_reset_at": self._to_int(record.get("individual_reset_at"), 0),
             "quota_source": str(record.get("quota_source") or "").strip(),
             "reset_at": self._to_int(record.get("reset_at"), 0),
             "check_error": str(record.get("check_error") or "").strip(),
@@ -246,7 +258,7 @@ class CredentialDB:
                         panel_id, name, panel_name, account, auth_index, provider, credential_type,
                         present_remote, enabled, standby, status_key, status_text, usage_text,
                         invalid_401, invalid_401_kind, invalid_401_label, quota_exhausted, usage_missing,
-                        used_percent, primary_used_percent, individual_used_percent, quota_source, reset_at,
+                        used_percent, primary_used_percent, individual_used_percent, primary_reset_at, individual_reset_at, quota_source, reset_at,
                         check_error, disabled_reason_source, disabled_reason_kind, disabled_reason_label,
                         disabled_reason_detail, disabled_at, priority_current, priority_desired,
                         priority_group, first_seen_at, last_seen_at, last_state_sync_at,
@@ -256,7 +268,7 @@ class CredentialDB:
                         :panel_id, :name, :panel_name, :account, :auth_index, :provider, :credential_type,
                         :present_remote, :enabled, :standby, :status_key, :status_text, :usage_text,
                         :invalid_401, :invalid_401_kind, :invalid_401_label, :quota_exhausted, :usage_missing,
-                        :used_percent, :primary_used_percent, :individual_used_percent, :quota_source, :reset_at,
+                        :used_percent, :primary_used_percent, :individual_used_percent, :primary_reset_at, :individual_reset_at, :quota_source, :reset_at,
                         :check_error, :disabled_reason_source, :disabled_reason_kind, :disabled_reason_label,
                         :disabled_reason_detail, :disabled_at, :priority_current, :priority_desired,
                         :priority_group, :first_seen_at, :last_seen_at, :last_state_sync_at,
@@ -298,6 +310,16 @@ class CredentialDB:
                             WHEN excluded.last_quota_check_at > 0 OR excluded.quota_exhausted = 1
                                 THEN excluded.individual_used_percent
                             ELSE credential_state.individual_used_percent
+                        END,
+                        primary_reset_at = CASE
+                            WHEN excluded.last_quota_check_at > 0 OR excluded.quota_exhausted = 1
+                                THEN excluded.primary_reset_at
+                            ELSE credential_state.primary_reset_at
+                        END,
+                        individual_reset_at = CASE
+                            WHEN excluded.last_quota_check_at > 0 OR excluded.quota_exhausted = 1
+                                THEN excluded.individual_reset_at
+                            ELSE credential_state.individual_reset_at
                         END,
                         quota_source = CASE
                             WHEN excluded.last_quota_check_at > 0 OR excluded.quota_exhausted = 1
@@ -478,6 +500,54 @@ class CredentialDB:
         with self._lock, self._conn:
             self._append_events_unlocked(prepared)
 
+    def mark_remote_missing(
+        self,
+        panel_id: str,
+        names: Iterable[str],
+        *,
+        status_key: str = "missing_remote",
+        status_text: str = "missing_remote",
+        updated_at: Optional[int] = None,
+    ) -> None:
+        target_panel_id = str(panel_id or "").strip()
+        selected = sorted({str(name or "").strip() for name in (names or []) if str(name or "").strip()})
+        if not target_panel_id or not selected:
+            return
+        now_ts = self._to_int(updated_at, int(time.time()))
+        placeholders = ",".join("?" for _ in selected)
+        with self._lock, self._conn:
+            self._conn.execute(
+                f"""
+                UPDATE credential_state
+                   SET present_remote = 0,
+                       enabled = 0,
+                       standby = 0,
+                       invalid_401 = 0,
+                       invalid_401_kind = '',
+                       invalid_401_label = '',
+                       check_error = '',
+                       disabled_reason_source = '',
+                       disabled_reason_kind = '',
+                       disabled_reason_label = '',
+                       disabled_reason_detail = '',
+                       disabled_at = 0,
+                       status_key = ?,
+                       status_text = ?,
+                       last_state_sync_at = ?,
+                       updated_at = ?
+                 WHERE panel_id = ?
+                   AND name IN ({placeholders})
+                """,
+                (
+                    str(status_key or "").strip(),
+                    str(status_text or status_key or "").strip(),
+                    now_ts,
+                    now_ts,
+                    target_panel_id,
+                    *selected,
+                ),
+            )
+
     def _append_events_unlocked(self, events: Iterable[dict]) -> None:
         prepared = []
         now_ts = int(time.time())
@@ -569,10 +639,15 @@ class CredentialDB:
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT panel_id, name, enabled, standby, invalid_401, quota_exhausted,
-                       usage_missing, reset_at, quota_source, used_percent,
+                    SELECT panel_id, name, panel_name, account, auth_index, provider, credential_type,
+                       present_remote, enabled, standby, status_key, status_text, usage_text,
+                       invalid_401, invalid_401_kind, invalid_401_label, quota_exhausted,
+                       usage_missing, reset_at, primary_reset_at, individual_reset_at, quota_source,
+                       used_percent, primary_used_percent, individual_used_percent,
+                       check_error, disabled_reason_source, disabled_reason_kind, disabled_reason_label,
+                       disabled_reason_detail, disabled_at,
                        priority_current, priority_desired, priority_group,
-                       last_401_check_at, last_quota_check_at, last_priority_applied_at
+                       last_state_sync_at, last_401_check_at, last_quota_check_at, last_priority_applied_at
                 FROM credential_state
                 {where}
                 """,
@@ -642,61 +717,30 @@ class CredentialDB:
         limit = max(1, int(limit or 100))
         if not panel_id:
             return []
-        args = [panel_id]
-        where = """
-            WHERE panel_id = ?
-              AND present_remote = 1
-              AND enabled = 1
-              AND standby = 0
-              AND invalid_401 = 0
-              AND quota_exhausted = 0
-              AND usage_missing = 0
-              AND priority_desired IS NOT NULL
-              AND priority_group IN ('d0','d1','d2','d3','d4','d5','d6')
-        """
         with self._lock:
-            groups = self._conn.execute(
-                f"""
-                SELECT priority_desired, COUNT(*) AS total
-                FROM credential_state
-                {where}
-                GROUP BY priority_desired
-                ORDER BY priority_desired DESC
-                """,
-                args,
-            ).fetchall()
-            chosen_priorities: List[int] = []
-            selected_total = 0
-            for row in groups:
-                priority = int(row["priority_desired"] or 0)
-                total = int(row["total"] or 0)
-                if selected_total == 0 and total >= limit:
-                    chosen_priorities = [priority]
-                    selected_total = limit
-                    break
-                if selected_total + total > limit and selected_total > 0:
-                    break
-                chosen_priorities.append(priority)
-                selected_total += total
-                if selected_total >= limit:
-                    break
-            if not chosen_priorities:
-                return []
-            placeholders = ",".join("?" for _ in chosen_priorities)
             rows = self._conn.execute(
-                f"""
+                """
                 SELECT panel_id, name, account, priority_group, priority_desired,
-                       priority_current, reset_at, last_quota_check_at
+                       priority_current, COALESCE(priority_current, priority_desired) AS live_priority,
+                       reset_at, last_quota_check_at, last_priority_applied_at
                 FROM credential_state
-                {where}
-                  AND priority_desired IN ({placeholders})
-                ORDER BY priority_desired DESC,
+                WHERE panel_id = ?
+                  AND present_remote = 1
+                  AND enabled = 1
+                  AND standby = 0
+                  AND invalid_401 = 0
+                  AND quota_exhausted = 0
+                  AND usage_missing = 0
+                  AND priority_desired IS NOT NULL
+                  AND priority_group IN ('d0','d1','d2','d3','d4','d5','d6')
+                ORDER BY COALESCE(priority_current, priority_desired) DESC,
+                         priority_desired DESC,
                          COALESCE(reset_at, 0) ASC,
                          COALESCE(last_quota_check_at, 0) ASC,
                          name ASC
                 LIMIT ?
                 """,
-                [*args, *chosen_priorities, limit],
+                (panel_id, limit),
             ).fetchall()
         return [dict(row) for row in rows]
 

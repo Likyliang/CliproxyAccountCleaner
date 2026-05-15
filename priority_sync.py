@@ -43,7 +43,8 @@ PRIORITY_GROUP_RANK = {group: index for index, group in enumerate(PRIORITY_GROUP
 HEALTHY_DAY_BASE = 10_000_000
 HEALTHY_DAY_STEP = 100_000
 RESET_MISSING_PRIORITY = HEALTHY_DAY_BASE - (len(DAY_BUCKETS) * HEALTHY_DAY_STEP)
-QUOTA_PRIORITY = RESET_MISSING_PRIORITY - HEALTHY_DAY_STEP
+# 额度耗尽账号必须沉到底部；不要和正常 D 桶只差一档，否则在高并发/高冷却场景下仍会频繁被选中。
+QUOTA_PRIORITY = 1_000
 PRIORITY_DETAIL_MAX_OFFSET = HEALTHY_DAY_STEP - 1
 SECONDS_PER_DAY = 24 * 60 * 60
 
@@ -66,6 +67,10 @@ class CredentialPlan:
     current_priority: Optional[int]
     desired_priority: int
     current_reset_at: Optional[int]
+    primary_reset_at: Optional[int]
+    individual_reset_at: Optional[int]
+    primary_used_percent: Optional[float]
+    individual_used_percent: Optional[float]
     reason: str
     priority_group: str = ""
     row_key: str = ""
@@ -129,6 +134,24 @@ def parse_priority_from_json(raw_text: str) -> Optional[int]:
         return None
     try:
         return int(raw)
+    except Exception:
+        return None
+
+
+def optional_int(value) -> Optional[int]:
+    if value in ("", None):
+        return None
+    try:
+        return int(value)
+    except Exception:
+        return None
+
+
+def optional_float(value) -> Optional[float]:
+    if value in ("", None):
+        return None
+    try:
+        return float(value)
     except Exception:
         return None
 
@@ -219,6 +242,63 @@ def priority_offset_from_reset_at(reset_at: Optional[int]) -> int:
     )
     scaled = int((seconds_of_day * PRIORITY_DETAIL_MAX_OFFSET) / max(1, SECONDS_PER_DAY - 1))
     return max(0, min(PRIORITY_DETAIL_MAX_OFFSET, scaled))
+
+
+def priority_scale_offset(raw_offset: int, max_offset: int) -> int:
+    raw = max(0, min(PRIORITY_DETAIL_MAX_OFFSET, int(raw_offset or 0)))
+    limit = max(0, min(PRIORITY_DETAIL_MAX_OFFSET, int(max_offset or 0)))
+    if limit <= 0:
+        return 0
+    return int((raw * limit) / max(1, PRIORITY_DETAIL_MAX_OFFSET))
+
+
+def credential_membership_tier(name: str = "", account: str = "", *extra_texts) -> str:
+    parts = [
+        str(name or "").strip().lower(),
+        str(account or "").strip().lower(),
+    ]
+    parts.extend(str(text or "").strip().lower() for text in extra_texts if str(text or "").strip())
+    text = " ".join(parts)
+    if not text:
+        return "unknown"
+    if any(marker in text for marker in ("-team.json", '"plan_type":"team"', '"chatgpt_plan_type":"team"', '"workspace":"team"')):
+        return "team"
+    if any(marker in text for marker in ("-pro.json", '"plan_type":"pro"', '"chatgpt_plan_type":"pro"')):
+        return "pro"
+    if any(marker in text for marker in ("-plus.json", '"plan_type":"plus"', '"chatgpt_plan_type":"plus"', '"plan_type":"paid"', '"chatgpt_plan_type":"paid"')):
+        return "plus"
+    if any(marker in text for marker in ('"plan_type":"free"', '"chatgpt_plan_type":"free"', "-free.json")):
+        return "free"
+    return "other"
+
+
+def healthy_priority_offset(item: CredentialPlan) -> int:
+    tier = credential_membership_tier(item.name, item.account, item.reason)
+    tier_slots = {
+        "pro": 0,
+        "plus": 1,
+        "other": 2,
+        "team": 3,
+        "free": 4,
+        "unknown": 4,
+    }
+    class_offset = int(tier_slots.get(tier, tier_slots["unknown"]) * 20_000)
+    detail_budget = 19_999
+    if tier == "team":
+        detail = 0
+        if item.primary_used_percent is not None:
+            detail += max(0, min(7_000, int(round(float(item.primary_used_percent) * 70))))
+        else:
+            detail += priority_scale_offset(priority_offset_from_reset_at(item.primary_reset_at or item.current_reset_at), 3_500)
+        if item.individual_used_percent is not None:
+            detail += max(0, min(9_000, int(round(float(item.individual_used_percent) * 90))))
+        else:
+            detail += priority_scale_offset(priority_offset_from_reset_at(item.individual_reset_at or item.current_reset_at), 4_500)
+        detail += priority_scale_offset(priority_offset_from_reset_at(item.primary_reset_at or item.current_reset_at), 2_500)
+        detail = min(detail_budget, detail)
+    else:
+        detail = priority_scale_offset(priority_offset_from_reset_at(item.current_reset_at), detail_budget)
+    return max(0, min(PRIORITY_DETAIL_MAX_OFFSET, class_offset + detail - int(item.priority_bias or 0)))
 
 
 def detailed_priority_for_group(group: str, reset_at: Optional[int], bias: int = 0) -> int:
@@ -422,18 +502,33 @@ def classify_row(row: dict, review_401: Dict[Tuple[str, str], dict], disabled_re
     reason = ""
     review_entry = review_401.get(key)
     disabled_entry = disabled_reasons.get(key)
+    status_key = str(row.get("status_key") or "").strip()
 
-    if review_entry or str(row.get("invalid_401_kind") or "").strip():
+    if review_entry or str(row.get("invalid_401_kind") or "").strip() or status_key == "invalid_401":
         label = str((review_entry or {}).get("reason_label") or row.get("invalid_401_label") or "401").strip()
         return "invalid_401", None, label
 
-    if disabled_entry and str(disabled_entry.get("reason_kind") or "").strip() == "quota_exhausted":
-        reset_at = disabled_entry.get("reset_at")
-        try:
-            reset_at = int(reset_at) if reset_at is not None else None
-        except Exception:
-            reset_at = None
-        reason = str(disabled_entry.get("reason_detail") or disabled_entry.get("reason_label") or "额度耗尽").strip()
+    quota_tracked = (
+        status_key == "invalid_quota"
+        or bool(row.get("quota_exhausted_tracked"))
+        or str(row.get("priority_group") or "").strip() == "quota_exhausted"
+        or (disabled_entry and str(disabled_entry.get("reason_kind") or "").strip() == "quota_exhausted")
+    )
+    if quota_tracked:
+        reset_at = None
+        if disabled_entry:
+            reset_at = optional_int(disabled_entry.get("reset_at"))
+        if reset_at is None:
+            reset_at = optional_int(row.get("db_reset_at"))
+        if reset_at is None:
+            reset_at = parse_reset_at_from_text(row.get("usage") or "")
+        reason = str(
+            (disabled_entry or {}).get("reason_detail")
+            or (disabled_entry or {}).get("reason_label")
+            or row.get("error")
+            or row.get("usage")
+            or "额度耗尽"
+        ).strip()
         return "quota_exhausted", reset_at, reason
 
     reset_at = parse_reset_at_from_text(row.get("usage") or "")
@@ -465,6 +560,11 @@ def classify_rows(rows: List[dict], review_401: Dict[Tuple[str, str], dict], dis
 def assign_priorities(records: List[CredentialPlan]) -> None:
     now_dt = datetime.now(SHANGHAI_TZ)
     for item in records:
+        tier = credential_membership_tier(item.name, item.account, item.reason)
+        if tier == "team":
+            team_resets = [ts for ts in (item.primary_reset_at, item.individual_reset_at, item.current_reset_at) if ts is not None]
+            if team_resets:
+                item.current_reset_at = min(team_resets)
         if item.classification == "healthy_known_reset":
             item.priority_group = reset_day_bucket(item.current_reset_at, now_dt) or "reset_at_missing"
         elif item.classification == "reset_at_missing":
@@ -473,11 +573,14 @@ def assign_priorities(records: List[CredentialPlan]) -> None:
             item.priority_group = "quota_exhausted"
         else:
             item.priority_group = "invalid_401"
-        item.desired_priority = detailed_priority_for_group(
-            item.priority_group,
-            item.current_reset_at,
-            bias=item.priority_bias,
-        )
+        if item.priority_group in DAY_BUCKETS:
+            item.desired_priority = priority_for_group(item.priority_group) - healthy_priority_offset(item)
+        else:
+            item.desired_priority = detailed_priority_for_group(
+                item.priority_group,
+                item.current_reset_at,
+                bias=item.priority_bias,
+            )
 
 
 def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple[List[CredentialPlan], dict]:
@@ -557,6 +660,10 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
                 current_priority=raw_priority,
                 desired_priority=0,
                 current_reset_at=reset_at,
+                primary_reset_at=optional_int(row.get("primary_reset_at")),
+                individual_reset_at=optional_int(row.get("individual_reset_at")),
+                primary_used_percent=optional_float(row.get("primary_used_percent")),
+                individual_used_percent=optional_float(row.get("individual_used_percent")),
                 reason=reason,
                 priority_group="",
                 row_key=str(row.get("row_key") or "").strip(),
@@ -846,7 +953,7 @@ def format_tg_message(report: dict) -> str:
         lines.append("到点恢复:")
         for item in recovery_results:
             lines.append(
-                f"- {item.get('panel_name')}: due={item.get('selected_rows', 0)} enabled={item.get('enabled', 0)} standby={item.get('to_standby', 0)}"
+                f"- {item.get('panel_name')}: due={item.get('selected_rows', 0)} checked={item.get('checked', 0)} recovered={item.get('recoverable', 0)} still_quota={item.get('still_quota', 0)}"
             )
     if summary:
         lines.append("优先级分层:")
@@ -926,7 +1033,7 @@ def run_quota_recovery(
     classified_rows: List[dict],
 ) -> List[dict]:
     recover_results = []
-    due_by_panel: Dict[str, List[str]] = defaultdict(list)
+    due_by_panel: Dict[str, int] = defaultdict(int)
     now_ts = int(time.time())
     for row in classified_rows:
         panel_id = str(row.get("panel_id") or "").strip()
@@ -943,22 +1050,19 @@ def run_quota_recovery(
             ready = False
         if not ready:
             continue
-        row_key = str(row.get("row_key") or "").strip()
-        if row_key:
-            due_by_panel[panel_id].append(row_key)
+        due_by_panel[panel_id] += 1
 
     for panel in (config.get("panels") or []):
         panel_id = str(panel.get("id") or "").strip()
         if not panel_id or (only_panel and panel_id != only_panel):
             continue
-        selected_rows = due_by_panel.get(panel_id, [])
-        if not selected_rows:
+        due_count = int(due_by_panel.get(panel_id) or 0)
+        if due_count <= 0:
             continue
         result = manager.run_action(
-            "recover_closed",
+            "quota_recheck_due",
             panel_id=panel_id,
             config=config,
-            selected_rows=selected_rows,
             timeout=timeout,
         )
         data = result.get("data") or {}
@@ -966,10 +1070,14 @@ def run_quota_recovery(
             {
                 "panel_id": panel_id,
                 "panel_name": str(panel.get("name") or panel_id).strip(),
-                "selected_rows": len(selected_rows),
-                "enabled": int(data.get("enabled") or 0),
-                "recoverable": int(data.get("recoverable") or 0),
+                "selected_rows": due_count,
+                "checked": int(data.get("checked") or 0),
+                "enabled": int(data.get("recovered") or 0),
+                "recoverable": int(data.get("recovered") or 0),
+                "still_quota": int(data.get("still_quota") or 0),
+                "priority_updated": int(data.get("priority_updated") or 0),
                 "to_standby": int(data.get("to_standby") or 0),
+                "error_count": int(data.get("error_count") or len(data.get("errors") or [])),
             }
         )
     return recover_results

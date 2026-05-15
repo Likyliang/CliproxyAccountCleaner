@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import gzip
 import hashlib
 import hmac
 import json
@@ -18,6 +19,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 from zoneinfo import ZoneInfo
 
 from credential_db import CredentialDB, credential_db_path
+
+
+class OperationBusyError(RuntimeError):
+    pass
 
 
 def _b(v):
@@ -58,6 +63,7 @@ def _rst(ts):
         return ""
 
 
+
 def _panel_slug(value):
     text = str(value or "").strip().lower()
     if not text:
@@ -72,6 +78,11 @@ def _panel_slug(value):
             out.append("-")
             last_dash = True
     return "".join(out).strip("-")
+
+
+def _safe_archive_filename(value):
+    name = str(value or "").strip().replace("\\", "_").replace("/", "_")
+    return name or "unnamed.json"
 
 
 def _normalize_totp_secret(raw):
@@ -139,11 +150,14 @@ DELETE_HISTORY_LOCK = threading.RLock()
 REVIEW_401_LOCK = threading.RLock()
 DISABLED_REASON_LOCK = threading.RLock()
 QUOTA_CHECK_RUNTIME_LOCK = threading.RLock()
+REVIEW_401_RESCUE_INTERVAL_SECONDS = 24 * 60 * 60
+REVIEW_401_RESCUE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 DELETE_SOURCE_LABELS = {
     "manual_delete": "手动删除",
     "auto_401_delete": "自动401删除",
     "auto_401_close": "自动401停用",
     "auto_401_mark": "自动401标记",
+    "auto_401_rescue_archive": "401救援归档",
     "auto_quota_delete": "自动额度删除",
 }
 REVIEW_401_REASON_LABELS = {
@@ -177,15 +191,21 @@ AUTO_BIG_PATROL_HOUR = 3
 AUTO_BIG_PATROL_MINUTE = 30
 AUTO_FRONTIER_QUOTA_INTERVAL_SECONDS = 30 * 60
 AUTO_FRONTIER_QUOTA_LIMIT = 10
+AUTO_FRONTIER_QUOTA_LIMIT_TEAM = 3
 PRIORITY_DATE_FMT = "%Y-%m-%d %H:%M"
 PRIORITY_DAY_BUCKETS = tuple(f"d{i}" for i in range(7))
 PRIORITY_DAY_BASE = 10_000_000
 PRIORITY_DAY_STEP = 100_000
 PRIORITY_RESET_MISSING = PRIORITY_DAY_BASE - (len(PRIORITY_DAY_BUCKETS) * PRIORITY_DAY_STEP)
-PRIORITY_QUOTA = PRIORITY_RESET_MISSING - PRIORITY_DAY_STEP
+# 额度耗尽账号必须沉到底部；不要和正常 D 桶只差一档，否则在高并发/高冷却场景下仍会频繁被选中。
+PRIORITY_QUOTA = 1_000
 PRIORITY_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_AUTO_401_ACTIONABLE_REASON_KINDS = ("token_expired", "invalid_session", "deactivated")
 DEFAULT_AUTO_401_UNKNOWN_THRESHOLD = 2
+DEFAULT_AUTO_401_UNKNOWN_MIN_AGE_SECONDS = 6 * 60 * 60
+DEFAULT_AUTO_401_SAFETY_MIN_CHECKED = 20
+DEFAULT_AUTO_401_SAFETY_BAD_RATIO_PERCENT = 80
+DEFAULT_AUTO_401_SAFETY_UNKNOWN_RATIO_PERCENT = 80
 PRIORITY_DETAIL_MAX_OFFSET = PRIORITY_DAY_STEP - 1
 SECONDS_PER_DAY = 24 * 60 * 60
 
@@ -261,6 +281,73 @@ def _priority_offset_from_reset_at(reset_at):
     seconds_of_day = target_dt.hour * 3600 + target_dt.minute * 60 + target_dt.second
     scaled = int((seconds_of_day * PRIORITY_DETAIL_MAX_OFFSET) / max(1, SECONDS_PER_DAY - 1))
     return max(0, min(PRIORITY_DETAIL_MAX_OFFSET, scaled))
+
+
+def _priority_scale_offset(raw_offset, max_offset):
+    raw = _i(raw_offset, 0, 0, PRIORITY_DETAIL_MAX_OFFSET)
+    limit = _i(max_offset, 0, 0, PRIORITY_DETAIL_MAX_OFFSET)
+    if limit <= 0:
+        return 0
+    return int((raw * limit) / max(1, PRIORITY_DETAIL_MAX_OFFSET))
+
+
+def _credential_membership_tier(name="", account="", *extra_texts):
+    parts = [
+        str(name or "").strip().lower(),
+        str(account or "").strip().lower(),
+    ]
+    parts.extend(str(text or "").strip().lower() for text in extra_texts if str(text or "").strip())
+    text = " ".join(parts)
+    if not text:
+        return "unknown"
+    if any(marker in text for marker in ("-team.json", '"plan_type":"team"', '"chatgpt_plan_type":"team"', '"workspace":"team"')):
+        return "team"
+    if any(marker in text for marker in ("-pro.json", '"plan_type":"pro"', '"chatgpt_plan_type":"pro"')):
+        return "pro"
+    if any(marker in text for marker in ("-plus.json", '"plan_type":"plus"', '"chatgpt_plan_type":"plus"', '"plan_type":"paid"', '"chatgpt_plan_type":"paid"')):
+        return "plus"
+    if any(marker in text for marker in ('"plan_type":"free"', '"chatgpt_plan_type":"free"', "-free.json")):
+        return "free"
+    return "other"
+
+
+def _healthy_priority_offset(row, reset_at, bias=0):
+    tier = _credential_membership_tier(
+        row.get("name"),
+        row.get("account"),
+        row.get("usage"),
+        row.get("status"),
+    )
+    tier_slots = {
+        "pro": 0,
+        "plus": 1,
+        "other": 2,
+        "team": 3,
+        "free": 4,
+        "unknown": 4,
+    }
+    class_offset = int(tier_slots.get(tier, tier_slots["unknown"]) * 20_000)
+    detail_budget = 19_999
+    if tier == "team":
+        detail = 0
+        primary_used = row.get("primary_used_percent")
+        weekly_used = row.get("individual_used_percent")
+        primary_reset_at = _i(row.get("primary_reset_at"), 0, 0, 10 ** 10)
+        weekly_reset_at = _i(row.get("individual_reset_at"), 0, 0, 10 ** 10)
+        if primary_used is not None:
+            detail += _i(round(float(primary_used) * 70), 0, 0, 7_000)
+        else:
+            detail += _priority_scale_offset(_priority_offset_from_reset_at(primary_reset_at or reset_at), 3_500)
+        if weekly_used is not None:
+            detail += _i(round(float(weekly_used) * 90), 0, 0, 9_000)
+        else:
+            detail += _priority_scale_offset(_priority_offset_from_reset_at(weekly_reset_at or reset_at), 4_500)
+        detail += _priority_scale_offset(_priority_offset_from_reset_at(primary_reset_at or reset_at), 2_500)
+        detail = min(detail_budget, detail)
+    else:
+        detail = _priority_scale_offset(_priority_offset_from_reset_at(reset_at), detail_budget)
+    offset = class_offset + detail - int(bias or 0)
+    return max(0, min(PRIORITY_DETAIL_MAX_OFFSET, offset))
 
 
 def _priority_group_from_value(value):
@@ -512,6 +599,12 @@ def _read_review_401_unlocked(path):
                     "last_status_code": _i(item.get("last_status_code"), 0, 0, 999),
                     "hit_count": _i(item.get("hit_count"), 1, 1, 10 ** 9),
                     "disabled": bool(item.get("disabled", True)),
+                    "recovery_attempts": _i(item.get("recovery_attempts"), 0, 0, 10 ** 9),
+                    "last_recovery_at": _i(item.get("last_recovery_at"), 0, 0, 10 ** 10),
+                    "consecutive_fail_days": _i(item.get("consecutive_fail_days"), 0, 0, 3650),
+                    "next_retry_at": _i(item.get("next_retry_at"), 0, 0, 10 ** 10),
+                    "last_recovery_status": str(item.get("last_recovery_status") or "").strip(),
+                    "last_recovery_message": str(item.get("last_recovery_message") or "").strip(),
                 })
             payload["entries"] = entries
     except FileNotFoundError:
@@ -654,6 +747,9 @@ def _upsert_review_401_entries(path, entries):
                 hit_count = _i(item.get("hit_count"), 0, 0, 10 ** 9)
                 if hit_count <= 0:
                     hit_count = (_i(prev.get("hit_count"), 1, 1, 10 ** 9) + 1) if same_reason else 1
+                next_retry_at = _i(item.get("next_retry_at"), _i(prev.get("next_retry_at"), 0, 0, 10 ** 10), 0, 10 ** 10)
+                if not prev and next_retry_at <= 0:
+                    next_retry_at = now_ts + REVIEW_401_RESCUE_INTERVAL_SECONDS
                 by_key[key] = {
                     "key": key,
                     "panel_id": panel_id,
@@ -670,6 +766,12 @@ def _upsert_review_401_entries(path, entries):
                     "last_status_code": _i(item.get("last_status_code"), _i(prev.get("last_status_code"), 0, 0, 999), 0, 999),
                     "hit_count": hit_count,
                     "disabled": bool(item.get("disabled", True)),
+                    "recovery_attempts": _i(item.get("recovery_attempts"), _i(prev.get("recovery_attempts"), 0, 0, 10 ** 9), 0, 10 ** 9),
+                    "last_recovery_at": _i(item.get("last_recovery_at"), _i(prev.get("last_recovery_at"), 0, 0, 10 ** 10), 0, 10 ** 10),
+                    "consecutive_fail_days": _i(item.get("consecutive_fail_days"), _i(prev.get("consecutive_fail_days"), 0, 0, 3650), 0, 3650),
+                    "next_retry_at": next_retry_at,
+                    "last_recovery_status": str(item.get("last_recovery_status") or prev.get("last_recovery_status") or "").strip(),
+                    "last_recovery_message": str(item.get("last_recovery_message") or prev.get("last_recovery_message") or "").strip(),
                 }
             payload["entries"] = sorted(by_key.values(), key=lambda x: (int(x.get("last_seen_at") or 0), str(x.get("key") or "")), reverse=True)
             _write_review_401_unlocked(path, payload)
@@ -743,6 +845,52 @@ def _remove_review_401_entries(path, panel_id, names):
         print(f"[cliproxy-web] 401核查名单清理失败: {e}", flush=True)
 
 
+def _update_review_401_rescue_state(path, panel_id, updates):
+    if not updates or not path:
+        return
+    current_panel_id = str(panel_id or "").strip()
+    normalized = {
+        str(name or "").strip(): dict(value or {})
+        for name, value in (updates or {}).items()
+        if str(name or "").strip() and isinstance(value, dict)
+    }
+    if not normalized:
+        return
+    try:
+        with REVIEW_401_LOCK:
+            payload = _read_review_401_unlocked(path)
+            changed = False
+            for item in payload.get("entries") or []:
+                item_panel_id = str(item.get("panel_id") or "").strip()
+                item_name = str(item.get("name") or "").strip()
+                if item_panel_id != current_panel_id or item_name not in normalized:
+                    continue
+                patch = normalized[item_name]
+                for key in (
+                    "recovery_attempts",
+                    "last_recovery_at",
+                    "consecutive_fail_days",
+                    "next_retry_at",
+                    "last_recovery_status",
+                    "last_recovery_message",
+                    "last_status_code",
+                    "reason_kind",
+                    "reason_label",
+                    "reason_code",
+                    "reason_message",
+                    "last_seen_at",
+                    "disabled",
+                ):
+                    if key in patch:
+                        item[key] = patch[key]
+                        changed = True
+            if changed:
+                payload["entries"] = sorted(payload.get("entries") or [], key=lambda x: (int(x.get("last_seen_at") or 0), str(x.get("key") or "")), reverse=True)
+                _write_review_401_unlocked(path, payload)
+    except Exception as e:
+        print(f"[cliproxy-web] 401救援队列更新失败: {e}", flush=True)
+
+
 def _remove_disabled_reason_entries(path, panel_id, names):
     selected = set(_names(names))
     current_panel_id = str(panel_id or "").strip()
@@ -772,6 +920,12 @@ def _empty_delete_bucket(panel_id="", panel_name=""):
         "last_7d": 0,
         "total": 0,
         "review_count": 0,
+        "rescue_due": 0,
+        "rescue_retry_later": 0,
+        "rescue_over_7d": 0,
+        "rescue_attempts": 0,
+        "next_rescue_at": 0,
+        "rescue_by_status": {},
         "review_by_reason": {key: 0 for key in REVIEW_401_REASON_LABELS},
         "by_source": {key: 0 for key in DELETE_SOURCE_LABELS},
         "last_event": None,
@@ -825,8 +979,26 @@ def _merge_review_bucket(bucket, item, now_ts):
     if not isinstance(item, dict):
         return
     first_seen_at = int(item.get("first_seen_at") or item.get("last_seen_at") or 0)
+    next_retry_at = _i(item.get("next_retry_at"), 0, 0, 10 ** 10)
+    attempts = _i(item.get("recovery_attempts"), 0, 0, 10 ** 9)
+    status = str(item.get("last_recovery_status") or "pending").strip() or "pending"
     bucket["review_count"] = int(bucket.get("review_count") or 0) + 1
     bucket["total"] = int(bucket.get("total") or 0) + 1
+    bucket["rescue_attempts"] = int(bucket.get("rescue_attempts") or 0) + attempts
+    if next_retry_at <= 0 or next_retry_at <= now_ts:
+        bucket["rescue_due"] = int(bucket.get("rescue_due") or 0) + 1
+    else:
+        bucket["rescue_retry_later"] = int(bucket.get("rescue_retry_later") or 0) + 1
+        current_next = int(bucket.get("next_rescue_at") or 0)
+        if current_next <= 0 or next_retry_at < current_next:
+            bucket["next_rescue_at"] = int(next_retry_at)
+    if first_seen_at > 0 and now_ts - first_seen_at >= REVIEW_401_RESCUE_MAX_AGE_SECONDS:
+        bucket["rescue_over_7d"] = int(bucket.get("rescue_over_7d") or 0) + 1
+    by_status = bucket.get("rescue_by_status")
+    if not isinstance(by_status, dict):
+        by_status = {}
+        bucket["rescue_by_status"] = by_status
+    by_status[status] = int(by_status.get(status) or 0) + 1
     if first_seen_at >= now_ts - 86400:
         bucket["last_24h"] = int(bucket.get("last_24h") or 0) + 1
     if first_seen_at >= now_ts - 7 * 86400:
@@ -901,12 +1073,12 @@ def _collect_401_stats(history_path, review_path, panel_defs=None):
     recent_events = []
     for event in history.get("events") or []:
         source = str(event.get("source") or "").strip()
-        if source not in ("auto_401_delete", "auto_401_close"):
+        if source not in ("auto_401_delete", "auto_401_close", "auto_401_rescue_archive"):
             continue
         public_event = _public_delete_event(event)
         if not public_event:
             continue
-        if source == "auto_401_delete":
+        if source in ("auto_401_delete", "auto_401_rescue_archive"):
             _merge_delete_bucket(global_bucket, public_event, now_ts)
         else:
             _merge_last_401_event(global_bucket, public_event)
@@ -915,7 +1087,7 @@ def _collect_401_stats(history_path, review_path, panel_defs=None):
             bucket = panels.setdefault(panel_id, {**_empty_delete_bucket(panel_id, public_event.get("panel_name") or panel_id), "review_count": 0})
             if not bucket.get("panel_name") and public_event.get("panel_name"):
                 bucket["panel_name"] = public_event["panel_name"]
-            if source == "auto_401_delete":
+            if source in ("auto_401_delete", "auto_401_rescue_archive"):
                 _merge_delete_bucket(bucket, public_event, now_ts)
             else:
                 _merge_last_401_event(bucket, public_event)
@@ -971,6 +1143,12 @@ def _collect_401_review_entries(review_path, panel_defs=None, panel_id="", reaso
             "last_seen_at": _i(item.get("last_seen_at"), 0, 0, 10 ** 10),
             "last_status_code": _i(item.get("last_status_code"), 0, 0, 999),
             "disabled": bool(item.get("disabled", True)),
+            "recovery_attempts": _i(item.get("recovery_attempts"), 0, 0, 10 ** 9),
+            "last_recovery_at": _i(item.get("last_recovery_at"), 0, 0, 10 ** 10),
+            "consecutive_fail_days": _i(item.get("consecutive_fail_days"), 0, 0, 3650),
+            "next_retry_at": _i(item.get("next_retry_at"), 0, 0, 10 ** 10),
+            "last_recovery_status": str(item.get("last_recovery_status") or "").strip(),
+            "last_recovery_message": str(item.get("last_recovery_message") or "").strip(),
         })
     entries.sort(key=lambda x: (int(x.get("last_seen_at") or 0), str(x.get("key") or "")), reverse=True)
     return entries
@@ -1120,11 +1298,13 @@ class PanelState:
             "invalid_401": bool(row.get("invalid_401")),
             "invalid_401_kind": str(row.get("invalid_401_kind") or "").strip(),
             "invalid_401_label": str(row.get("invalid_401_label") or "").strip(),
-            "quota_exhausted": bool(row.get("invalid_quota")),
+            "quota_exhausted": bool(row.get("invalid_quota")) and not bool(row.get("invalid_401")),
             "usage_missing": bool(row.get("disabled")) and not bool(row.get("invalid_401")) and not bool(row.get("invalid_quota")) and not bool(str(usage_text or "").strip()),
             "used_percent": row.get("used_percent"),
             "primary_used_percent": row.get("primary_used_percent"),
             "individual_used_percent": row.get("individual_used_percent"),
+            "primary_reset_at": row.get("primary_reset_at"),
+            "individual_reset_at": row.get("individual_reset_at"),
             "quota_source": str(row.get("quota_source") or "").strip(),
             "reset_at": row.get("reset_at") or 0,
             "check_error": str(row.get("check_error") or "").strip(),
@@ -1177,6 +1357,21 @@ class PanelState:
             self.credential_db.append_events(events)
         except Exception as exc:
             self._log(f"状态库事件写入失败: panel={self._panel_meta()[0]} err={exc}")
+
+    def _db_mark_remote_missing_names(self, names, status_key="missing_remote", status_text="missing_remote"):
+        selected = _names(names)
+        if not selected:
+            return
+        try:
+            self.credential_db.mark_remote_missing(
+                self._panel_meta()[0],
+                selected,
+                status_key=status_key,
+                status_text=status_text,
+                updated_at=_now_ts(),
+            )
+        except Exception as exc:
+            self._log(f"状态库远端缺失标记失败: panel={self._panel_meta()[0]} err={exc}")
 
     def credential_db_summary(self):
         panel_id, _ = self._panel_meta()
@@ -1319,11 +1514,27 @@ class PanelState:
                     continue
                 db_row = db_map.get(name) or {}
                 existing_group = str(db_row.get("priority_group") or "").strip()
+                primary_reset_at = _i(row.get("primary_reset_at"), 0, 0, 10 ** 10)
+                if primary_reset_at <= 0:
+                    primary_reset_at = _i(db_row.get("primary_reset_at"), 0, 0, 10 ** 10)
+                individual_reset_at = _i(row.get("individual_reset_at"), 0, 0, 10 ** 10)
+                if individual_reset_at <= 0:
+                    individual_reset_at = _i(db_row.get("individual_reset_at"), 0, 0, 10 ** 10)
+                tier = _credential_membership_tier(
+                    name,
+                    str(row.get("account") or "").strip(),
+                    row.get("usage"),
+                    row.get("status"),
+                )
                 reset_at = _i(row.get("reset_at"), 0, 0, 10 ** 10)
                 if reset_at <= 0:
                     reset_at = _priority_reset_from_usage(self._usage(row))
                 if reset_at <= 0:
                     reset_at = _i(db_row.get("reset_at"), 0, 0, 10 ** 10)
+                if tier == "team":
+                    team_resets = [ts for ts in (primary_reset_at, individual_reset_at, reset_at) if _i(ts, 0, 0, 10 ** 10) > 0]
+                    if team_resets:
+                        reset_at = min(team_resets)
                 quota_exhausted = bool(row.get("invalid_quota")) or bool(db_row.get("quota_exhausted"))
                 priority_group = "reset_at_missing"
                 if row.get("invalid_401"):
@@ -1340,13 +1551,28 @@ class PanelState:
                     name=name,
                     account=str(row.get("account") or "").strip(),
                 )
+                row_priority = self._row_priority_value(row)
+                db_priority = db_row.get("priority_current")
+                prefer_db_priority = (
+                    db_priority is not None
+                    and _i(db_row.get("last_priority_applied_at"), 0, 0, 10 ** 10)
+                    > _i(db_row.get("last_state_sync_at"), 0, 0, 10 ** 10)
+                )
                 records.append(
                     {
                         "panel_id": panel_id,
                         "panel_name": panel_name,
                         "name": name,
-                        "priority_current": self._row_priority_value(row) if self._row_priority_value(row) is not None else db_row.get("priority_current"),
-                        "priority_desired": _priority_value_for_group(priority_group, reset_at=reset_at, bias=priority_bias),
+                        "priority_current": (
+                            db_priority
+                            if prefer_db_priority
+                            else (row_priority if row_priority is not None else db_priority)
+                        ),
+                        "priority_desired": (
+                            _priority_value_for_group(priority_group) - _healthy_priority_offset(row, reset_at, bias=priority_bias)
+                            if priority_group in PRIORITY_DAY_BUCKETS
+                            else _priority_value_for_group(priority_group, reset_at=reset_at, bias=priority_bias)
+                        ),
                         "priority_group": priority_group,
                         "last_priority_applied_at": db_row.get("last_priority_applied_at"),
                     }
@@ -1393,6 +1619,353 @@ class PanelState:
         if data.get("status") != "ok":
             raise RuntimeError(f"上传凭证失败: name={name} resp={data}")
 
+    def _review_401_entries_for_panel(self):
+        panel_id, _ = self._panel_meta()
+        with REVIEW_401_LOCK:
+            payload = _read_review_401_unlocked(self.review_401_path)
+        return [
+            dict(item)
+            for item in (payload.get("entries") or [])
+            if str(item.get("panel_id") or "").strip() == panel_id and str(item.get("name") or "").strip()
+        ]
+
+    def _rescue_archive_dir(self, now_ts=None):
+        panel_id, panel_name = self._panel_meta()
+        stamp = datetime.fromtimestamp(int(now_ts or time.time())).strftime("%Y%m%d-%H%M%S")
+        panel_slug = _panel_slug(panel_name or panel_id) or _panel_slug(panel_id) or "panel"
+        path_cls = self.ns["Path"]
+        base = path_cls("/data") if os.path.isdir("/data") and os.access("/data", os.W_OK) else self._out_path("data")
+        path = base / "401-rescue-archive" / stamp / f"{panel_id}-{panel_slug}"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "auth-files").mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _backup_auth_files_for_rescue(self, names, rt, archive_dir):
+        selected = _names(names)
+        if not selected:
+            return {"ok_names": [], "failed_names": [], "results": []}
+        import concurrent.futures
+        files_dir = archive_dir / "auth-files"
+        files_dir.mkdir(parents=True, exist_ok=True)
+
+        def one(name):
+            try:
+                text = self._download_auth_file_text(rt["base"], rt["token"], name, rt["timeout"])
+                target = files_dir / _safe_archive_filename(name)
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(text)
+                return {"name": name, "ok": True, "path": str(target.relative_to(archive_dir)), "bytes": len(text.encode("utf-8"))}
+            except Exception as exc:
+                return {"name": name, "ok": False, "error": str(exc)}
+
+        workers = max(1, min(32, int(rt.get("delete_workers") or 8), len(selected)))
+        results = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(one, name) for name in selected]
+            for fut in concurrent.futures.as_completed(futures):
+                results.append(fut.result())
+        ok_names = sorted({item.get("name") for item in results if item.get("ok") and item.get("name")})
+        failed_names = sorted(set(selected) - set(ok_names))
+        return {"ok_names": ok_names, "failed_names": failed_names, "results": results}
+
+    def _delete_archived_401_names(self, names, rt, archive_dir):
+        selected = _names(names)
+        if not selected:
+            return {"deleted_names": [], "failed_names": [], "results": []}
+        ret = asyncio.run(self.ns["delete_names"](rt["base"], rt["token"], selected, rt["delete_workers"], rt["timeout"]))
+        deleted = sorted({item.get("name") for item in ret if item.get("deleted") and item.get("name")})
+        failed = sorted(set(selected) - set(deleted))
+        deleted_set = set(deleted)
+        with self.lock:
+            self._refresh_standby_from_rows_locked()
+            self.rows = [x for x in self.rows if x.get("name") not in deleted_set]
+            self.standby = {x for x in self.standby if x not in deleted_set}
+            self._clear_quota_recovery_retry_locked(deleted_set)
+            self._cleanup_quota_recovery_retry_locked()
+        self._save_standby()
+        if deleted:
+            self._clear_disabled_reason_entries(deleted)
+            self._clear_review_401_entries(deleted)
+            self._db_mark_remote_missing_names(deleted, status_key="archived_401", status_text="archived_401")
+            self._record_delete_event("auto_401_rescue_archive", len(deleted))
+            now_ts = _now_ts()
+            self._db_append_events([
+                {
+                    "panel_id": self._panel_meta()[0],
+                    "name": name,
+                    "event_type": "invalid_401_archived",
+                    "event_source": "auto_401_rescue_archive",
+                    "status_key": "archived_401",
+                    "payload": {"archive_dir": str(archive_dir)},
+                    "created_at": now_ts,
+                }
+                for name in deleted
+            ])
+        return {"deleted_names": deleted, "failed_names": failed, "results": ret}
+
+    def rescue_401_plan(self, now_ts=None):
+        now_ts = int(now_ts or time.time())
+        entries = self._review_401_entries_for_panel()
+        due_names = []
+        next_ts = 0
+        overdue_7d = 0
+        for item in entries:
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            next_retry_at = _i(item.get("next_retry_at"), 0, 0, 10 ** 10)
+            if next_retry_at <= 0 or next_retry_at <= now_ts:
+                due_names.append(name)
+            elif next_ts <= 0 or next_retry_at < next_ts:
+                next_ts = next_retry_at
+            first_seen = _i(item.get("first_seen_at"), 0, 0, 10 ** 10)
+            if first_seen > 0 and now_ts - first_seen >= REVIEW_401_RESCUE_MAX_AGE_SECONDS:
+                overdue_7d += 1
+        return {
+            "enabled": True,
+            "total": len(entries),
+            "due_count": len(due_names),
+            "due_names": due_names,
+            "overdue_7d": overdue_7d,
+            "next_ts": int(now_ts if due_names else next_ts or 0),
+        }
+
+    def rescue_401_queue(self, now_ts=None, force=False, limit=None, track_progress=True):
+        now_ts = int(now_ts or time.time())
+        panel_id, panel_name = self._panel_meta()
+        entries = self._review_401_entries_for_panel()
+        if not entries:
+            return {
+                "enabled": True,
+                "candidates": 0,
+                "checked": 0,
+                "recovered": 0,
+                "archived": 0,
+                "retry_later": 0,
+                "ambiguous": 0,
+                "missing_remote": 0,
+                "backup_failed": 0,
+                "delete_failed": 0,
+                "archive_dir": "",
+            }
+        due = []
+        for item in entries:
+            next_retry_at = _i(item.get("next_retry_at"), 0, 0, 10 ** 10)
+            if force or next_retry_at <= 0 or next_retry_at <= now_ts:
+                due.append(item)
+        if limit not in (None, "", 0):
+            due = due[:max(1, int(limit))]
+        if not due:
+            next_retry = min((_i(item.get("next_retry_at"), 0, 0, 10 ** 10) for item in entries if _i(item.get("next_retry_at"), 0, 0, 10 ** 10) > 0), default=0)
+            return {
+                "enabled": True,
+                "candidates": 0,
+                "checked": 0,
+                "recovered": 0,
+                "archived": 0,
+                "retry_later": len(entries),
+                "ambiguous": 0,
+                "missing_remote": 0,
+                "backup_failed": 0,
+                "delete_failed": 0,
+                "archive_dir": "",
+                "next_retry_at": next_retry,
+            }
+
+        rt = self._runtime(True)
+        with self.lock:
+            rows_loaded = bool(self.rows)
+        if not rows_loaded:
+            try:
+                self.refresh()
+            except Exception as refresh_exc:
+                self._log(f"401救援前刷新列表失败，将继续按远端 auth-files 复查: {refresh_exc}")
+        selected_names = [str(item.get("name") or "").strip() for item in due if str(item.get("name") or "").strip()]
+        if track_progress:
+            self._progress_start("rescue_401", len(selected_names) or 1, label="401救援", extra={"recovered": 0, "archived": 0, **self._live_counts()})
+            self._progress_update_message(f"正在复查 {len(selected_names)} 个401救援账号...")
+
+        files = self.ns["fetch_auth_files"](rt["base"], rt["token"], rt["timeout"])
+        by_name = {str(item.get("name") or "").strip(): item for item in files if str(item.get("name") or "").strip()}
+        missing_remote = sorted(set(selected_names) - set(by_name))
+        if missing_remote:
+            with self.lock:
+                missing_set = set(missing_remote)
+                self.rows = [row for row in self.rows if str(row.get("name") or "").strip() not in missing_set]
+            self._clear_disabled_reason_entries(missing_remote)
+            self._clear_review_401_entries(missing_remote)
+            self._db_mark_remote_missing_names(missing_remote, status_key="missing_remote", status_text="missing_remote")
+
+        candidates = [by_name[name] for name in selected_names if name in by_name]
+        if not candidates:
+            if track_progress:
+                self._progress_finish(f"401救援完成: 远端已不存在 {len(missing_remote)} 个")
+            return {
+                "enabled": True,
+                "candidates": len(selected_names),
+                "checked": 0,
+                "recovered": 0,
+                "archived": 0,
+                "retry_later": 0,
+                "ambiguous": 0,
+                "missing_remote": len(missing_remote),
+                "backup_failed": 0,
+                "delete_failed": 0,
+                "archive_dir": "",
+            }
+
+        probe = asyncio.run(self.ns["probe_accounts"](
+            rt["base"], rt["token"], candidates, rt["ua"], rt["chat_id"],
+            rt["workers"], rt["timeout"], rt["retries"],
+            refresh_candidates=False,
+        ))
+        self._apply_probe(probe)
+        by_entry = {str(item.get("name") or "").strip(): item for item in due}
+        recovered_candidates = sorted({
+            item.get("name")
+            for item in probe
+            if item.get("name") and item.get("status_code") == 200 and not item.get("invalid_401") and not item.get("error")
+        })
+        invalid_names = sorted({item.get("name") for item in probe if item.get("name") and item.get("invalid_401")})
+        known = set(recovered_candidates) | set(invalid_names)
+        ambiguous_names = sorted({item.get("name") for item in probe if item.get("name") and item.get("name") not in known})
+
+        enabled = []
+        enable_failed = []
+        if recovered_candidates:
+            if track_progress:
+                self._progress_update_message(f"正在恢复 {len(recovered_candidates)} 个可用账号...")
+            recover_result = self.recover(recovered_candidates, drop_standby=True)
+            enabled = sorted(recover_result.get("ok_names") or [])
+            enable_failed = sorted(set(recovered_candidates) - set(enabled))
+            if enabled:
+                self._db_append_events([
+                    {
+                        "panel_id": panel_id,
+                        "name": name,
+                        "event_type": "invalid_401_recovered",
+                        "event_source": "auto_401_rescue",
+                        "status_key": "active",
+                        "payload": {},
+                        "created_at": now_ts,
+                    }
+                    for name in enabled
+                ])
+
+        archive_due = []
+        retry_updates = {}
+        retry_base = now_ts + REVIEW_401_RESCUE_INTERVAL_SECONDS
+
+        def fail_patch(name, status, message="", probe_item=None, count_failure=True):
+            entry = by_entry.get(name) or {}
+            attempts = _i(entry.get("recovery_attempts"), 0, 0, 10 ** 9) + 1
+            fails = _i(entry.get("consecutive_fail_days"), 0, 0, 3650) + (1 if count_failure else 0)
+            patch = {
+                "recovery_attempts": attempts,
+                "last_recovery_at": now_ts,
+                "consecutive_fail_days": fails,
+                "next_retry_at": retry_base,
+                "last_recovery_status": status,
+                "last_recovery_message": str(message or "").strip()[:500],
+                "last_seen_at": now_ts,
+            }
+            if probe_item:
+                reason_kind = _normalize_401_reason_kind(probe_item.get("invalid_401_kind"))
+                patch.update({
+                    "last_status_code": _i(probe_item.get("status_code"), 0, 0, 999),
+                    "reason_kind": reason_kind,
+                    "reason_label": str(probe_item.get("invalid_401_label") or REVIEW_401_REASON_LABELS.get(reason_kind, "未分类")).strip(),
+                    "reason_code": str(probe_item.get("invalid_401_code") or "").strip(),
+                    "reason_message": str(probe_item.get("invalid_401_message") or "").strip(),
+                    "disabled": True,
+                })
+            return patch
+
+        probe_by_name = {str(item.get("name") or "").strip(): item for item in probe if str(item.get("name") or "").strip()}
+        for name in invalid_names:
+            entry = by_entry.get(name) or {}
+            first_seen = _i(entry.get("first_seen_at"), now_ts, 0, 10 ** 10) or now_ts
+            if now_ts - first_seen >= REVIEW_401_RESCUE_MAX_AGE_SECONDS:
+                archive_due.append(name)
+            else:
+                p = probe_by_name.get(name) or {}
+                retry_updates[name] = fail_patch(name, "still_401", p.get("invalid_401_message") or p.get("invalid_401_code") or "仍然401", p, count_failure=True)
+        for name in ambiguous_names + enable_failed:
+            p = probe_by_name.get(name) or {}
+            retry_updates[name] = fail_patch(name, "deferred", p.get("error") or "本次复查结果不明确，暂不归档", p, count_failure=False)
+
+        archive_dir = None
+        backup_failed = []
+        delete_failed = []
+        archived = []
+        backup_results = {"results": []}
+        delete_results = {"results": []}
+        if archive_due:
+            archive_dir = self._rescue_archive_dir(now_ts)
+            if track_progress:
+                self._progress_update_message(f"正在备份 {len(archive_due)} 个满7天仍401账号...")
+            backup_results = self._backup_auth_files_for_rescue(archive_due, rt, archive_dir)
+            backup_ok = list(backup_results.get("ok_names") or [])
+            backup_failed = list(backup_results.get("failed_names") or [])
+            if backup_ok:
+                if track_progress:
+                    self._progress_update_message(f"正在从池子移出 {len(backup_ok)} 个已备份401账号...")
+                delete_results = self._delete_archived_401_names(backup_ok, rt, archive_dir)
+                archived = list(delete_results.get("deleted_names") or [])
+                delete_failed = list(delete_results.get("failed_names") or [])
+            for name in sorted(set(backup_failed) | set(delete_failed)):
+                retry_updates[name] = fail_patch(name, "archive_failed", "备份或删除失败，暂不移出池子", probe_by_name.get(name), count_failure=False)
+
+        if retry_updates:
+            _update_review_401_rescue_state(self.review_401_path, panel_id, retry_updates)
+
+        manifest_path = ""
+        if archive_dir:
+            manifest = {
+                "created_at": now_ts,
+                "panel_id": panel_id,
+                "panel_name": panel_name,
+                "candidates": len(selected_names),
+                "checked": len(probe),
+                "recovered": enabled,
+                "archive_due": archive_due,
+                "archived": archived,
+                "backup_failed": backup_failed,
+                "delete_failed": delete_failed,
+                "missing_remote": missing_remote,
+                "ambiguous": ambiguous_names,
+                "enable_failed": enable_failed,
+                "backup_results": backup_results.get("results") or [],
+                "delete_results": delete_results.get("results") or [],
+                "probe_results": probe,
+            }
+            manifest_path = str(archive_dir / "manifest.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+        summary = {
+            "enabled": True,
+            "candidates": len(selected_names),
+            "checked": len(probe),
+            "recovered": len(enabled),
+            "archived": len(archived),
+            "retry_later": len(retry_updates),
+            "ambiguous": len(ambiguous_names),
+            "missing_remote": len(missing_remote),
+            "backup_failed": len(backup_failed),
+            "delete_failed": len(delete_failed),
+            "archive_dir": str(archive_dir or ""),
+            "manifest": manifest_path,
+        }
+        if track_progress:
+            self._progress_set_extra(recovered=len(enabled), archived=len(archived), **self._live_counts())
+            self._progress_finish(f"401救援完成: 复查={len(probe)} 恢复={len(enabled)} 归档={len(archived)} 暂留={len(retry_updates)}")
+        self._log(
+            f"401救援完成: candidates={len(selected_names)} checked={len(probe)} recovered={len(enabled)} "
+            f"archived={len(archived)} retry_later={len(retry_updates)} missing={len(missing_remote)} | {self._status_summary_text()}"
+        )
+        return summary
+
     def _apply_priority_to_names(self, names):
         selected = _names(names)
         if not selected:
@@ -1406,6 +1979,9 @@ class PanelState:
             db_row = state_map.get(name) or {}
             desired = db_row.get("priority_desired")
             if desired is None:
+                continue
+            current = db_row.get("priority_current")
+            if current is not None and int(current) == int(desired):
                 continue
             try:
                 raw_text = self._download_auth_file_text(rt["base"], rt["token"], name, rt["timeout"])
@@ -1423,6 +1999,24 @@ class PanelState:
             except Exception as exc:
                 errors.append(f"{name}: {exc}")
         if ok_names:
+            applied_at = _now_ts()
+            with self.lock:
+                row_map = {
+                    str(row.get("name") or "").strip(): row
+                    for row in self.rows
+                    if str(row.get("name") or "").strip()
+                }
+                for name in ok_names:
+                    desired = (state_map.get(name) or {}).get("priority_desired")
+                    if desired is None:
+                        continue
+                    row = row_map.get(name)
+                    if row is None:
+                        continue
+                    row["priority"] = int(desired)
+                    raw = row.get("raw")
+                    if isinstance(raw, dict):
+                        raw["priority"] = int(desired)
             self.credential_db.update_priority_records(
                 [
                     {
@@ -1432,11 +2026,11 @@ class PanelState:
                         "priority_current": (state_map.get(name) or {}).get("priority_desired"),
                         "priority_desired": (state_map.get(name) or {}).get("priority_desired"),
                         "priority_group": (state_map.get(name) or {}).get("priority_group"),
-                        "last_priority_applied_at": _now_ts(),
+                        "last_priority_applied_at": applied_at,
                     }
                     for name in ok_names
                 ],
-                applied_at=_now_ts(),
+                applied_at=applied_at,
             )
             self._db_append_events(
                 [
@@ -1450,7 +2044,7 @@ class PanelState:
                             "priority_group": (state_map.get(name) or {}).get("priority_group"),
                             "priority_desired": (state_map.get(name) or {}).get("priority_desired"),
                         },
-                        "created_at": _now_ts(),
+                        "created_at": applied_at,
                     }
                     for name in ok_names
                 ]
@@ -1502,19 +2096,83 @@ class PanelState:
             )
         return result
 
+    def _collect_quota_action_names(self, quota_results):
+        if not quota_results:
+            return [], []
+        with self.lock:
+            invalid_401_names = {
+                str(row.get("name") or "").strip()
+                for row in self.rows
+                if row.get("invalid_401") and str(row.get("name") or "").strip()
+            }
+        invalid_names = []
+        limit_only_names = []
+        seen_invalid = set()
+        seen_limit_only = set()
+        for item in quota_results:
+            name = str(item.get("name") or "").strip()
+            if not name or not item.get("invalid_quota") or name in invalid_401_names:
+                continue
+            if name not in seen_invalid:
+                seen_invalid.add(name)
+                invalid_names.append(name)
+            if str(item.get("quota_source") or "").strip() == "status_message" and name not in seen_limit_only:
+                seen_limit_only.add(name)
+                limit_only_names.append(name)
+        return invalid_names, limit_only_names
+
+    def _apply_quota_action_silent(self, names, rt, *, source="auto_quota_priority", limit_only_names=None):
+        selected = _names(names)
+        if not selected:
+            return {
+                "mode": str(rt.get("auto_quota") or "mark"),
+                "selected": 0,
+                "limit_only": 0,
+                "priority_updated": 0,
+                "closed": 0,
+                "deleted": 0,
+                "handled_total": 0,
+            }
+        mode = str(rt.get("auto_quota") or "mark").strip().lower()
+        if mode not in {"close", "delete", "mark"}:
+            mode = "mark"
+        limit_only = set(_names(limit_only_names))
+        priority_updated = closed = deleted = 0
+        if mode == "delete":
+            to_delete = [name for name in selected if name not in limit_only]
+            mark_only = [name for name in selected if name in limit_only]
+            if to_delete:
+                deleted = self._delete_silent(to_delete, rt, source="auto_quota_delete")
+            if mark_only:
+                priority_updated = self._apply_quota_priority_silent(mark_only, source=source)
+        elif mode == "close":
+            closed = self._close_silent(selected, rt, source="auto_quota_close")
+        else:
+            priority_updated = self._apply_quota_priority_silent(selected, source=source)
+        return {
+            "mode": mode,
+            "selected": len(selected),
+            "limit_only": len(limit_only),
+            "priority_updated": int(priority_updated or 0),
+            "closed": int(closed or 0),
+            "deleted": int(deleted or 0),
+            "handled_total": int(priority_updated or 0) + int(closed or 0) + int(deleted or 0),
+        }
+
     def frontier_quota_check(self, limit=AUTO_FRONTIER_QUOTA_LIMIT):
         if not self.rows:
             self.refresh()
         self.sync_priority_state()
         panel_id, _ = self._panel_meta()
-        candidates_meta = self.credential_db.frontier_candidates(panel_id, limit=limit)
+        frontier_limit = self._frontier_quota_limit(limit)
+        candidates_meta = self.credential_db.frontier_candidates(panel_id, limit=frontier_limit)
         names = [str(item.get("name") or "").strip() for item in candidates_meta if str(item.get("name") or "").strip()]
         if not names:
-            return {"selected": 0, "checked": 0, "invalid_quota": 0, "priority_updated": 0, "groups": [], "message": "前沿窗口为空"}
+            return {"selected": 0, "checked": 0, "invalid_quota": 0, "priority_updated": 0, "groups": [], "limit": frontier_limit, "message": "前沿窗口为空"}
         rt = self._runtime(True)
         cands = self._cands(names, include_closed=False)
         if not cands:
-            return {"selected": len(names), "checked": 0, "invalid_quota": 0, "priority_updated": 0, "groups": sorted({str(item.get('priority_group') or '') for item in candidates_meta if item.get('priority_group')}), "message": "前沿窗口无可检测账号"}
+            return {"selected": len(names), "checked": 0, "invalid_quota": 0, "priority_updated": 0, "groups": sorted({str(item.get('priority_group') or '') for item in candidates_meta if item.get('priority_group')}), "limit": frontier_limit, "message": "前沿窗口无可检测账号"}
         self._progress_start("frontier_quota", len(cands), label="前沿额度检测", extra={"invalid_quota": 0, **self._live_counts()})
         try:
             self._progress_update_message(f"正在检测前沿窗口 {len(cands)} 个账号...")
@@ -1536,21 +2194,47 @@ class PanelState:
             self._apply_quota(ret)
             touched_names = [str(item.get("name") or "").strip() for item in ret if str(item.get("name") or "").strip()]
             self.sync_priority_state(touched_names)
-            bad_names = sorted({str(item.get("name") or "").strip() for item in ret if item.get("invalid_quota") and str(item.get("name") or "").strip()})
-            priority_result = self._apply_priority_to_names(bad_names) if bad_names else {"updated": 0, "errors": [], "ok_names": []}
-            repair_result = self._repair_quota_priority_drift(
-                limit=max(int(limit or 0), 200),
-                exclude_names=bad_names,
-                source="frontier_quota_repair",
-            )
+            bad_names, limit_only_names = self._collect_quota_action_names(ret)
+            quota_mode = str(rt.get("auto_quota") or "mark").strip().lower()
+            if quota_mode == "mark":
+                priority_result = self._apply_priority_to_names(touched_names) if touched_names else {"updated": 0, "errors": [], "ok_names": []}
+                repair_result = self._repair_quota_priority_drift(
+                    limit=max(max(frontier_limit, len(touched_names)), 200),
+                    exclude_names=touched_names,
+                    source="frontier_quota_repair",
+                )
+                quota_action_result = {
+                    "mode": "mark",
+                    "priority_updated": int(priority_result.get("updated") or 0) + int(repair_result.get("updated") or 0),
+                    "closed": 0,
+                    "deleted": 0,
+                    "handled_total": int(priority_result.get("updated") or 0) + int(repair_result.get("updated") or 0),
+                }
+                quota_errors = list(priority_result.get("errors") or []) + list(repair_result.get("errors") or [])
+            else:
+                quota_action_result = self._apply_quota_action_silent(
+                    bad_names,
+                    rt,
+                    source="frontier_quota_priority",
+                    limit_only_names=limit_only_names,
+                )
+                repair_result = {"updated": 0, "errors": [], "ok_names": []}
+                quota_errors = []
             self._progress_set_extra(**self._live_counts())
-            updated_total = int(priority_result.get("updated") or 0) + int(repair_result.get("updated") or 0)
+            updated_total = int(quota_action_result.get("priority_updated") or 0)
             repaired_only = int(repair_result.get("updated") or 0)
-            message = (
-                f"前沿额度检测完成: 检测={len(ret)} 耗尽={len(bad_names)} "
-                f"priority更新={updated_total}"
-                + (f" 补写={repaired_only}" if repaired_only > 0 else "")
-            )
+            quota_mode = str(quota_action_result.get("mode") or quota_mode or "mark")
+            if quota_mode == "close":
+                quota_tail = f"关闭={int(quota_action_result.get('closed') or 0)}"
+            elif quota_mode == "delete":
+                quota_tail = f"删除={int(quota_action_result.get('deleted') or 0)}"
+                if updated_total > 0:
+                    quota_tail += f" 标记={updated_total}"
+            else:
+                quota_tail = f"priority更新={updated_total}"
+                if repaired_only > 0:
+                    quota_tail += f" 补写={repaired_only}"
+            message = f"前沿额度检测完成: 检测={len(ret)} 耗尽={len(bad_names)} {quota_tail}"
             self._progress_finish(message)
             return {
                 "selected": len(names),
@@ -1558,9 +2242,14 @@ class PanelState:
                 "invalid_quota": len(bad_names),
                 "priority_updated": updated_total,
                 "priority_repaired": repaired_only,
+                "quota_action": quota_mode,
+                "quota_closed": int(quota_action_result.get("closed") or 0),
+                "quota_deleted": int(quota_action_result.get("deleted") or 0),
+                "handled_quota": int(quota_action_result.get("handled_total") or 0),
+                "limit": frontier_limit,
                 "groups": sorted({str(item.get('priority_group') or '') for item in candidates_meta if item.get('priority_group')}),
                 "message": message,
-                "errors": list(priority_result.get("errors") or []) + list(repair_result.get("errors") or []),
+                "errors": quota_errors,
             }
         except Exception as exc:
             self._progress_finish(f"前沿额度检测失败: {exc}")
@@ -1668,6 +2357,20 @@ class PanelState:
             rt = self._runtime(False)
         return max(1, int(rt.get("auto_quota_intv") or DEFAULT_AUTO_QUOTA_CHECK_INTERVAL_MINUTES))
 
+    def _frontier_quota_limit(self, limit=None):
+        if limit not in (None, "", 0):
+            return max(1, int(limit))
+        panel_id, panel_name = self._panel_meta()
+        with self.lock:
+            panel_conf = dict(self.conf or {})
+        configured = panel_conf.get("auto_frontier_quota_limit")
+        if configured not in (None, "", 0):
+            return max(1, int(configured))
+        panel_text = f"{panel_id} {panel_name}".lower()
+        if "team" in panel_text or "团队" in str(panel_name or ""):
+            return AUTO_FRONTIER_QUOTA_LIMIT_TEAM
+        return AUTO_FRONTIER_QUOTA_LIMIT
+
     def _quota_check_runtime_snapshot(self):
         with QUOTA_CHECK_RUNTIME_LOCK:
             return _read_quota_check_runtime_unlocked(self.quota_check_runtime_path)
@@ -1725,6 +2428,8 @@ class PanelState:
             row["used_percent"] = None
             row["primary_used_percent"] = None
             row["individual_used_percent"] = None
+            row["primary_reset_at"] = None
+            row["individual_reset_at"] = None
             row["reset_at"] = None
             row["quota_source"] = ""
         self._cleanup_quota_recovery_retry_locked()
@@ -1793,6 +2498,10 @@ class PanelState:
                 row["primary_used_percent"] = entry.get("primary_used_percent")
             if row.get("individual_used_percent") is None:
                 row["individual_used_percent"] = entry.get("individual_used_percent")
+            if row.get("primary_reset_at") is None:
+                row["primary_reset_at"] = entry.get("primary_reset_at")
+            if row.get("individual_reset_at") is None:
+                row["individual_reset_at"] = entry.get("individual_reset_at")
             if not row.get("quota_source"):
                 row["quota_source"] = str(entry.get("quota_source") or "").strip()
             if not row.get("reset_at"):
@@ -1920,18 +2629,31 @@ class PanelState:
             rt = self._runtime(False)
         return bool(rt.get("auto_recover_quota_reset"))
 
+    @staticmethod
+    def _quota_recovery_reset_ts(row):
+        try:
+            return float((row or {}).get("reset_at") or 0)
+        except Exception:
+            return 0.0
+
+    def _quota_recovery_row_eligible(self, row):
+        if not isinstance(row, dict):
+            return False
+        if row.get("standby"):
+            return False
+        if row.get("invalid_401"):
+            return False
+        if not row.get("invalid_quota"):
+            return False
+        return self._quota_recovery_reset_ts(row) > 0
+
     def _cleanup_quota_recovery_retry_locked(self):
         valid = set()
         for row in self.rows:
             name = str(row.get("name") or "").strip()
-            if not name or row.get("standby") or not row.get("disabled") or not row.get("invalid_quota"):
+            if not name or not self._quota_recovery_row_eligible(row):
                 continue
-            try:
-                reset_ts = float(row.get("reset_at") or 0)
-            except Exception:
-                reset_ts = 0
-            if reset_ts > 0:
-                valid.add(name)
+            valid.add(name)
         for name in list(self._quota_recovery_retry_after):
             if name not in valid:
                 self._quota_recovery_retry_after.pop(name, None)
@@ -1954,14 +2676,9 @@ class PanelState:
         next_ts = 0.0
         for row in self.rows:
             name = str(row.get("name") or "").strip()
-            if not name or row.get("standby") or not row.get("disabled") or not row.get("invalid_quota"):
+            if not name or not self._quota_recovery_row_eligible(row):
                 continue
-            try:
-                reset_ts = float(row.get("reset_at") or 0)
-            except Exception:
-                reset_ts = 0
-            if reset_ts <= 0:
-                continue
+            reset_ts = self._quota_recovery_reset_ts(row)
             ready_at = max(reset_ts + AUTO_QUOTA_RESET_GRACE_SECONDS,
                            float(self._quota_recovery_retry_after.get(name) or 0))
             if ready_at <= now_ts:
@@ -1974,8 +2691,18 @@ class PanelState:
         rt = self._runtime(False)
         if not self._auto_quota_reset_enabled(rt):
             return {"enabled": False, "due_names": [], "next_ts": 0.0}
-        panel_id, _ = self._panel_meta()
         current_ts = _i(now_ts, _now_ts(), 0, 10 ** 10)
+        with self.lock:
+            has_rows = bool(self.rows)
+            if has_rows:
+                plan = self._quota_reset_recovery_plan_locked(current_ts)
+        if has_rows:
+            return {
+                "enabled": True,
+                "due_names": list(plan.get("due_names") or []),
+                "next_ts": float(plan.get("next_ts") or 0),
+            }
+        panel_id, _ = self._panel_meta()
         due = self.credential_db.due_quota_recheck_candidates(panel_id, now_ts=current_ts, grace_seconds=AUTO_QUOTA_RESET_GRACE_SECONDS, limit=5000)
         summary = self.credential_db.quota_summary(panel_id, now_ts=current_ts, grace_seconds=AUTO_QUOTA_RESET_GRACE_SECONDS)
         return {
@@ -2009,14 +2736,11 @@ class PanelState:
                 if row.get("standby"):
                     standby_quota += 1
                     continue
-                if not row.get("disabled"):
+                if row.get("invalid_401"):
                     continue
-                pending_recovery += 1
-                try:
-                    reset_ts = int(float(row.get("reset_at") or 0))
-                except Exception:
-                    reset_ts = 0
+                reset_ts = int(self._quota_recovery_reset_ts(row) or 0)
                 if reset_ts > 0:
+                    pending_recovery += 1
                     reset_known += 1
                     if next_reset_at <= 0 or reset_ts < next_reset_at:
                         next_reset_at = reset_ts
@@ -2345,6 +3069,30 @@ class PanelState:
                 default=DEFAULT_AUTO_401_ACTIONABLE_REASON_KINDS,
             ),
             "auto_401_unknown_threshold": _i(c.get("auto_401_unknown_threshold"), DEFAULT_AUTO_401_UNKNOWN_THRESHOLD, 1, 10),
+            "auto_401_unknown_min_age_seconds": _i(
+                c.get("auto_401_unknown_min_age_seconds"),
+                DEFAULT_AUTO_401_UNKNOWN_MIN_AGE_SECONDS,
+                0,
+                7 * 24 * 60 * 60,
+            ),
+            "auto_401_safety_min_checked": _i(
+                c.get("auto_401_safety_min_checked"),
+                DEFAULT_AUTO_401_SAFETY_MIN_CHECKED,
+                1,
+                100000,
+            ),
+            "auto_401_safety_bad_ratio_percent": _i(
+                c.get("auto_401_safety_bad_ratio_percent"),
+                DEFAULT_AUTO_401_SAFETY_BAD_RATIO_PERCENT,
+                1,
+                100,
+            ),
+            "auto_401_safety_unknown_ratio_percent": _i(
+                c.get("auto_401_safety_unknown_ratio_percent"),
+                DEFAULT_AUTO_401_SAFETY_UNKNOWN_RATIO_PERCENT,
+                1,
+                100,
+            ),
             "auto_fill": _b(auto_fill),
             "auto_target": _i(c.get("auto_keep_active_count"), 0, 0, 99999),
             "auto_recover_quota_reset": False if not self._quota_checks_enabled() else _b(auto_recover_quota_reset),
@@ -2578,6 +3326,9 @@ class PanelState:
         old_row = old_row or {}
         name = str(raw.get("name") or "").strip()
         status = str(raw.get("status") or old_row.get("status") or "unknown")
+        remote_enabled = not bool(raw.get("disabled"))
+        remote_active = remote_enabled and str(status or "").strip().lower() == "active"
+        carry_invalid_401 = bool(old_row.get("invalid_401")) and not remote_active
         row = {
             "name": name,
             "account": raw.get("account") or raw.get("email") or "",
@@ -2589,18 +3340,20 @@ class PanelState:
             "disabled": bool(raw.get("disabled")),
             "stream_error_active": self.ns["_is_stream_error_active"](status, raw.get("status_message") or ""),
             "standby": name in self.standby,
-            "invalid_401": bool(old_row.get("invalid_401")),
+            "invalid_401": carry_invalid_401,
             "invalid_quota": bool(old_row.get("invalid_quota")) if self._quota_checks_enabled() else False,
-            "invalid_401_kind": str(old_row.get("invalid_401_kind") or ""),
-            "invalid_401_label": str(old_row.get("invalid_401_label") or ""),
-            "invalid_401_code": str(old_row.get("invalid_401_code") or ""),
-            "invalid_401_message": str(old_row.get("invalid_401_message") or ""),
+            "invalid_401_kind": str(old_row.get("invalid_401_kind") or "") if carry_invalid_401 else "",
+            "invalid_401_label": str(old_row.get("invalid_401_label") or "") if carry_invalid_401 else "",
+            "invalid_401_code": str(old_row.get("invalid_401_code") or "") if carry_invalid_401 else "",
+            "invalid_401_message": str(old_row.get("invalid_401_message") or "") if carry_invalid_401 else "",
             "used_percent": old_row.get("used_percent") if self._quota_checks_enabled() else None,
             "primary_used_percent": old_row.get("primary_used_percent") if self._quota_checks_enabled() else None,
             "individual_used_percent": old_row.get("individual_used_percent") if self._quota_checks_enabled() else None,
+            "primary_reset_at": old_row.get("primary_reset_at") if self._quota_checks_enabled() else None,
+            "individual_reset_at": old_row.get("individual_reset_at") if self._quota_checks_enabled() else None,
             "reset_at": old_row.get("reset_at") if self._quota_checks_enabled() else None,
             "quota_source": old_row.get("quota_source") if self._quota_checks_enabled() else "",
-            "check_error": old_row.get("check_error") or "",
+            "check_error": "" if (remote_active and bool(old_row.get("invalid_401"))) else (old_row.get("check_error") or ""),
             "raw": raw,
             **self._blank_disabled_reason_fields(),
         }
@@ -2618,6 +3371,32 @@ class PanelState:
                 self._apply_disabled_reason_to_row(row, old_reason)
             if reason_entry:
                 self._apply_disabled_reason_to_row(row, reason_entry)
+        return row
+
+    def _hydrate_row_quota_state_from_db(self, row, db_row=None):
+        if not self._quota_checks_enabled():
+            return row
+        if not isinstance(row, dict):
+            return row
+        db_row = db_row or {}
+        if not isinstance(db_row, dict):
+            return row
+        if row.get("invalid_401"):
+            row["invalid_quota"] = False
+            return row
+        if not bool(db_row.get("quota_exhausted")):
+            return row
+        row["invalid_quota"] = True
+        for key in ("used_percent", "primary_used_percent", "individual_used_percent"):
+            if row.get(key) is None:
+                row[key] = db_row.get(key)
+        for key in ("primary_reset_at", "individual_reset_at", "reset_at"):
+            if not _i(row.get(key), 0, 0, 10 ** 10):
+                row[key] = db_row.get(key)
+        if not str(row.get("quota_source") or "").strip():
+            row["quota_source"] = str(db_row.get("quota_source") or "").strip()
+        if not str(row.get("check_error") or "").strip():
+            row["check_error"] = "额度耗尽"
         return row
 
     def _live_counts(self):
@@ -2642,6 +3421,52 @@ class PanelState:
                 out[name] = dict(item)
         return out
 
+    def _auto_401_safety_summary(self, probe_results, rt):
+        results = list(probe_results or [])
+        checked = len(results)
+        bad = [item for item in results if item.get("invalid_401")]
+        bad_count = len(bad)
+        actionable_kinds = set(_normalize_reason_kind_list(
+            (rt or {}).get("auto_401_actionable_reason_kinds"),
+            default=DEFAULT_AUTO_401_ACTIONABLE_REASON_KINDS,
+        ))
+        unknown_like = [
+            item for item in bad
+            if _normalize_401_reason_kind(item.get("invalid_401_kind")) not in actionable_kinds
+        ]
+        blank_unknown = [
+            item for item in unknown_like
+            if not str(item.get("invalid_401_code") or "").strip()
+            and not str(item.get("invalid_401_message") or "").strip()
+        ]
+        min_checked = int((rt or {}).get("auto_401_safety_min_checked") or DEFAULT_AUTO_401_SAFETY_MIN_CHECKED)
+        bad_ratio_limit = int((rt or {}).get("auto_401_safety_bad_ratio_percent") or DEFAULT_AUTO_401_SAFETY_BAD_RATIO_PERCENT)
+        unknown_ratio_limit = int((rt or {}).get("auto_401_safety_unknown_ratio_percent") or DEFAULT_AUTO_401_SAFETY_UNKNOWN_RATIO_PERCENT)
+        bad_ratio = (bad_count * 100.0 / checked) if checked else 0.0
+        unknown_ratio = (len(unknown_like) * 100.0 / bad_count) if bad_count else 0.0
+        blocked = (
+            checked >= min_checked
+            and bad_count > 0
+            and bad_ratio >= bad_ratio_limit
+            and unknown_ratio >= unknown_ratio_limit
+        )
+        return {
+            "blocked": bool(blocked),
+            "checked": checked,
+            "bad401": bad_count,
+            "unknown_like": len(unknown_like),
+            "blank_unknown": len(blank_unknown),
+            "bad_ratio_percent": round(bad_ratio, 2),
+            "unknown_ratio_percent": round(unknown_ratio, 2),
+            "min_checked": min_checked,
+            "bad_ratio_limit": bad_ratio_limit,
+            "unknown_ratio_limit": unknown_ratio_limit,
+            "message": (
+                "疑似上游/网络批量误判：本轮401比例过高且主要是未分类401，已禁止自动停用/删除，仅加入复核。"
+                if blocked else ""
+            ),
+        }
+
     def _plan_auto_401_handling(self, names, rt):
         selected = _names(names)
         if not selected:
@@ -2651,6 +3476,8 @@ class PanelState:
             default=DEFAULT_AUTO_401_ACTIONABLE_REASON_KINDS,
         ))
         unknown_threshold = max(1, int(rt.get("auto_401_unknown_threshold") or DEFAULT_AUTO_401_UNKNOWN_THRESHOLD))
+        unknown_min_age = max(0, int(rt.get("auto_401_unknown_min_age_seconds") or DEFAULT_AUTO_401_UNKNOWN_MIN_AGE_SECONDS))
+        now_ts = _now_ts()
         review_map = self._review_401_entry_map()
         reason_counts = {}
         action_names = []
@@ -2669,10 +3496,15 @@ class PanelState:
             hit_count = max(1, _i(review_entry.get("hit_count"), 0, 0, 10 ** 9) + 1)
             if reason_kind in actionable_kinds:
                 action_names.append(name)
-            elif hit_count >= unknown_threshold:
-                action_names.append(name)
             else:
-                review_only_names.append(name)
+                first_seen_at = _i(review_entry.get("first_seen_at"), 0, 0, 10 ** 10)
+                last_seen_at = _i(review_entry.get("last_seen_at"), 0, 0, 10 ** 10)
+                anchor_ts = first_seen_at or last_seen_at or now_ts
+                seen_age = max(0, now_ts - anchor_ts)
+                if hit_count >= unknown_threshold and seen_age >= unknown_min_age:
+                    action_names.append(name)
+                else:
+                    review_only_names.append(name)
         return {
             "action_names": action_names,
             "review_only_names": review_only_names,
@@ -2680,11 +3512,47 @@ class PanelState:
         }
 
     def snapshot(self):
+        def _public_config():
+            cfg = self._runtime(False)
+            pub = {"base_url": cfg["base"], "token": cfg["token"], "target_type": cfg["target_type"],
+                   "provider": cfg["provider"], "workers": cfg["workers"], "quota_workers": cfg["quota_workers"],
+                   "delete_workers": cfg["delete_workers"], "close_workers": cfg["close_workers"],
+                   "enable_workers": cfg["enable_workers"], "timeout": cfg["timeout"], "retries": cfg["retries"],
+                   "weekly_quota_threshold": cfg["weekly"], "primary_quota_threshold": cfg["primary"],
+                   "chatgpt_account_id": cfg["chat_id"], "auto_check_interval_minutes": cfg["auto_intv"],
+                   "auto_quota_check_interval_minutes": cfg["auto_quota_intv"],
+                   "auto_401_action": cfg["auto_401"], "auto_quota_action": cfg["auto_quota"],
+                   "auto_allow_closed_scan": cfg["auto_fill"], "auto_keep_active_count": cfg["auto_target"],
+                   "auto_recover_quota_reset": cfg["auto_recover_quota_reset"]}
+            if not self._quota_checks_enabled():
+                pub["auto_quota_action"] = "mark"
+                pub["auto_recover_quota_reset"] = False
+            return pub
+
+        def _status_from_db(item, key):
+            text = str(item.get("status_text") or "").strip()
+            if text:
+                return text
+            return {
+                "active": "active",
+                "standby": "备用",
+                "closed": "已停用",
+                "invalid_401": "401无效",
+                "invalid_quota": "额度低层",
+                "unknown": "未知",
+            }.get(key, key or "未知")
+
+        panel_id, _ = self._panel_meta()
+        db_info = self._priority_row_info_map()
         with self.lock:
-            db_info = self._priority_row_info_map()
-            rows = []
-            sm = {"total": len(self.rows), "active": 0, "unknown": 0, "closed": 0, "standby": 0, "invalid_401": 0, "invalid_quota": 0}
-            for a in self.rows:
+            memory_rows = list(self.rows)
+            auto_payload = {"running": self.auto_running, "status": self.auto_status, "last_summary": dict(self.auto_last or {})}
+        rows = []
+        sm = {"total": 0, "active": 0, "unknown": 0, "closed": 0, "standby": 0, "invalid_401": 0, "invalid_quota": 0}
+
+        if memory_rows:
+            sm["total"] = len(memory_rows)
+            for a in memory_rows:
                 k = self._bucket(a)
                 if k in sm:
                     sm[k] += 1
@@ -2704,23 +3572,50 @@ class PanelState:
                               "priority_current": priority.get("priority_current"),
                               "quota_exhausted_tracked": bool(priority.get("quota_exhausted_tracked")),
                               "db_reset_at": priority.get("db_reset_at")})
-            cfg = self._runtime(False)
-            pub = {"base_url": cfg["base"], "token": cfg["token"], "target_type": cfg["target_type"],
-                   "provider": cfg["provider"], "workers": cfg["workers"], "quota_workers": cfg["quota_workers"],
-                   "delete_workers": cfg["delete_workers"], "close_workers": cfg["close_workers"],
-                   "enable_workers": cfg["enable_workers"], "timeout": cfg["timeout"], "retries": cfg["retries"],
-                   "weekly_quota_threshold": cfg["weekly"], "primary_quota_threshold": cfg["primary"],
-                   "chatgpt_account_id": cfg["chat_id"], "auto_check_interval_minutes": cfg["auto_intv"],
-                   "auto_quota_check_interval_minutes": cfg["auto_quota_intv"],
-                   "auto_401_action": cfg["auto_401"], "auto_quota_action": cfg["auto_quota"],
-                   "auto_allow_closed_scan": cfg["auto_fill"], "auto_keep_active_count": cfg["auto_target"],
-                   "auto_recover_quota_reset": cfg["auto_recover_quota_reset"]}
-            if not self._quota_checks_enabled():
-                pub["auto_quota_action"] = "mark"
-                pub["auto_recover_quota_reset"] = False
-            return {"rows": rows, "summary": sm,
-                    "auto": {"running": self.auto_running, "status": self.auto_status, "last_summary": dict(self.auto_last or {})},
-                    "config": pub}
+        else:
+            # Fast first paint after service restart: use local credential_state.db as a cache
+            # instead of waiting for each remote CPA panel to refresh.
+            db_rows = [item for item in self.credential_db.state_map(panel_id).values() if int(item.get("present_remote") or 0) == 1]
+            sm["total"] = len(db_rows)
+            for item in sorted(db_rows, key=lambda x: str(x.get("name") or "").lower()):
+                name = str(item.get("name") or "").strip()
+                if bool(item.get("invalid_401")):
+                    k = "invalid_401"
+                elif bool(item.get("quota_exhausted")):
+                    k = "invalid_quota"
+                elif bool(item.get("standby")):
+                    k = "standby"
+                elif bool(item.get("enabled")):
+                    k = "active"
+                else:
+                    k = "closed"
+                if k in sm:
+                    sm[k] += 1
+                priority = db_info.get(name) or item
+                disabled_reason_label = str(item.get("disabled_reason_label") or "").strip()
+                check_error = str(item.get("check_error") or "").strip()
+                error_text = check_error or (f"原因: {disabled_reason_label}" if disabled_reason_label else "")
+                rows.append({
+                    "name": name,
+                    "account": str(item.get("account") or ""),
+                    "status_key": k,
+                    "status": _status_from_db(item, k),
+                    "usage": str(item.get("usage_text") or ""),
+                    "error": error_text,
+                    "disabled": not bool(item.get("enabled")),
+                    "standby": bool(item.get("standby")),
+                    "invalid_401_kind": str(item.get("invalid_401_kind") or ""),
+                    "invalid_401_label": str(item.get("invalid_401_label") or ""),
+                    "disabled_reason_label": disabled_reason_label,
+                    "disabled_reason_source": str(item.get("disabled_reason_source") or ""),
+                    "priority_group": str(priority.get("priority_group") or ""),
+                    "priority_label": str(priority.get("priority_label") or _priority_group_label(priority.get("priority_group")) or "-"),
+                    "priority_desired": priority.get("priority_desired"),
+                    "priority_current": priority.get("priority_current"),
+                    "quota_exhausted_tracked": bool(item.get("quota_exhausted")),
+                    "db_reset_at": item.get("reset_at"),
+                })
+        return {"rows": rows, "summary": sm, "auto": auto_payload, "config": _public_config()}
 
     def _active_count(self):
         with self.lock:
@@ -2735,6 +3630,8 @@ class PanelState:
             self._progress_update_message("正在从管理端获取账号列表...")
             files = self.ns["fetch_auth_files"](rt["base"], rt["token"], rt["timeout"])
             reason_map = self._load_disabled_reason_map()
+            panel_id, _ = self._panel_meta()
+            db_map = self.credential_db.state_map(panel_id)
             stale_reason_names = []
             with self.lock:
                 old = {x.get("name"): x for x in self.rows if x.get("name")}
@@ -2746,13 +3643,16 @@ class PanelState:
                         continue
                     if (not raw.get("disabled")) and n in reason_map:
                         stale_reason_names.append(n)
-                    out.append(self._row_from_raw(raw, old.get(n) or {}, reason_map.get(n)))
+                    row = self._row_from_raw(raw, old.get(n) or {}, reason_map.get(n))
+                    self._hydrate_row_quota_state_from_db(row, db_map.get(n) or {})
+                    out.append(row)
                 self.rows = sorted(out, key=lambda x: (x.get("name") or "").lower())
                 if not self._quota_checks_enabled():
                     self._clear_quota_state_locked()
                 self._cleanup_quota_recovery_retry_locked()
             if stale_reason_names:
                 self._clear_disabled_reason_entries(stale_reason_names)
+                self._clear_review_401_entries(stale_reason_names)
             if not self._quota_checks_enabled():
                 self._clear_quota_output()
             self._db_sync_rows(mark_missing=True)
@@ -2928,6 +3828,7 @@ class PanelState:
                 a["invalid_401_code"] = str(r.get("invalid_401_code") or "")
                 a["invalid_401_message"] = str(r.get("invalid_401_message") or "")
                 if a["invalid_401"]:
+                    a["invalid_quota"] = False
                     detail = a["invalid_401_message"] or a["invalid_401_code"]
                     a["check_error"] = f"{a['invalid_401_label']}: {detail}" if detail else (a["invalid_401_label"] or "401无效")
                 else:
@@ -2982,14 +3883,20 @@ class PanelState:
                 name = str(a.get("name") or r.get("name") or "").strip()
                 if name:
                     touched_names.append(name)
-                a["invalid_quota"] = bool(r.get("invalid_quota"))
+                a["invalid_quota"] = bool(r.get("invalid_quota")) and not bool(a.get("invalid_401"))
                 a["used_percent"] = r.get("used_percent")
                 a["primary_used_percent"] = r.get("primary_used_percent")
                 a["individual_used_percent"] = r.get("individual_used_percent")
+                a["primary_reset_at"] = r.get("primary_reset_at")
+                a["individual_reset_at"] = r.get("individual_reset_at")
                 a["reset_at"] = r.get("reset_at")
                 a["quota_source"] = r.get("quota_source")
                 if r.get("error"):
                     a["check_error"] = r.get("error")
+                elif a["invalid_quota"]:
+                    a["check_error"] = "额度耗尽"
+                else:
+                    a["check_error"] = ""
                 if a["invalid_quota"] and name:
                     events.append(
                         {
@@ -3003,6 +3910,8 @@ class PanelState:
                                 "used_percent": r.get("used_percent"),
                                 "primary_used_percent": r.get("primary_used_percent"),
                                 "individual_used_percent": r.get("individual_used_percent"),
+                                "primary_reset_at": r.get("primary_reset_at"),
+                                "individual_reset_at": r.get("individual_reset_at"),
                                 "quota_source": r.get("quota_source"),
                                 "reset_at": r.get("reset_at"),
                                 "error": r.get("error"),
@@ -3346,13 +4255,13 @@ class PanelState:
             "enabled": True,
             "due": len(due_names),
             "candidates": int(result.get("selected") or 0),
-            "scanned": int(result.get("scanned") or 0),
+            "scanned": int(result.get("checked") or result.get("scanned") or 0),
             "recoverable": int(result.get("recovered") or 0),
             "enabled_count": int(result.get("recovered") or 0),
             "to_standby": 0,
             "skipped_by_target": 0,
             "retry_deferred": len(retry_names),
-            "error_count": int(result.get("error_count") or 0),
+            "error_count": int(result.get("error_count") or len(result.get("errors") or [])),
         }
         self._log(
             "自动恢复额度耗尽账号: "
@@ -3381,6 +4290,7 @@ class PanelState:
             if ok:
                 self._clear_disabled_reason_entries(sorted(ok))
                 self._clear_review_401_entries(sorted(ok))
+                self._db_sync_rows(mark_missing=True)
             self._record_delete_event("manual_delete", len(ok))
             self._progress_finish(f"删除完成: 成功={len(ok)} 失败={len(n) - len(ok)}")
             self._log(f"删除账号: selected={len(n)} success={len(ok)} failed={len(n) - len(ok)}")
@@ -3441,11 +4351,18 @@ class PanelState:
 
             with self.lock:
                 bad401 = [x.get("name") for x in self.rows if x.get("invalid_401") and not x.get("disabled")]
-                badq = [x.get("name") for x in self.rows if x.get("invalid_quota") and not x.get("disabled")] if s.get("quota_ran") else []
-            auto_401_plan = self._plan_auto_401_handling(bad401, rt)
-            action_401 = list(auto_401_plan.get("action_names") or [])
-            review_only_401 = list(auto_401_plan.get("review_only_names") or [])
-            review_mark_401 = list(bad401) if rt["auto_401"] == "mark" else review_only_401
+                badq = [x.get("name") for x in self.rows if x.get("invalid_quota") and not x.get("invalid_401") and not x.get("disabled")] if s.get("quota_ran") else []
+            auto_401_safety = dict(s.get("auto_401_safety") or {})
+            if auto_401_safety.get("blocked"):
+                auto_401_plan = {"action_names": [], "review_only_names": list(bad401), "reason_counts": {}}
+                action_401 = []
+                review_only_401 = list(bad401)
+                review_mark_401 = list(bad401)
+            else:
+                auto_401_plan = self._plan_auto_401_handling(bad401, rt)
+                action_401 = list(auto_401_plan.get("action_names") or [])
+                review_only_401 = list(auto_401_plan.get("review_only_names") or [])
+                review_mark_401 = list(bad401) if rt["auto_401"] == "mark" else review_only_401
             if review_mark_401:
                 self._record_401_review_entries(review_mark_401, source="auto_401_mark", status_code=401)
             self._progress_set_extra(**self._live_counts(), invalid_401=len(bad401), invalid_quota=len(badq))
@@ -3459,8 +4376,20 @@ class PanelState:
                 self._progress_update_message(f"正在停用 {len(action_401)} 个可确认401账号，并加入核查名单...")
                 h401 = self._close_silent(action_401, rt, source="auto_401_close")
             if s.get("quota_ran") and badq:
-                self._progress_update_message(f"正在下调 {len(badq)} 个额度耗尽账号的优先级...")
-                hq = self._apply_quota_priority_silent(badq, source="auto_quota_priority")
+                quota_mode = str(rt.get("auto_quota") or "mark").strip().lower()
+                if quota_mode == "close":
+                    self._progress_update_message(f"正在关闭 {len(badq)} 个额度耗尽账号...")
+                elif quota_mode == "delete":
+                    self._progress_update_message(f"正在处理 {len(badq)} 个额度耗尽账号（删除/标记）...")
+                else:
+                    self._progress_update_message(f"正在下调 {len(badq)} 个额度耗尽账号的优先级...")
+                quota_action_result = self._apply_quota_action_silent(
+                    s.get("invalid_quota_names") or badq,
+                    rt,
+                    source="auto_quota_priority",
+                    limit_only_names=s.get("invalid_quota_limit_only_names") or [],
+                )
+                hq = int(quota_action_result.get("handled_total") or 0)
             self._progress_set_extra(handled_401=h401, handled_quota=hq, **self._live_counts())
 
             result = {
@@ -3473,21 +4402,39 @@ class PanelState:
                 "refill_error_count": 0,
                 "quota_schedule": quota_schedule,
             }
+            try:
+                rescue = self.rescue_401_queue(track_progress=True)
+            except Exception as rescue_exc:
+                rescue = {"enabled": False, "error": str(rescue_exc)}
+                self._log(f"401救援失败: {rescue_exc}")
+            result["rescue_401"] = rescue
             quota_tail = (
                 f"额度={s.get('invalid_quota', 0)} 处理额度={hq}"
                 if s.get("quota_ran")
                 else f"额度本轮跳过，下次最早 {_rst(s.get('quota_next_ts')) or '24小时后'}"
             )
             review_tail = f" 待复核401={len(review_mark_401)}" if review_mark_401 else ""
+            rescue_tail = ""
+            if rescue.get("enabled") is False:
+                rescue_tail = " 401救援失败"
+            elif rescue.get("candidates"):
+                rescue_tail = f" 401救援恢复={rescue.get('recovered', 0)} 归档={rescue.get('archived', 0)}"
             self._progress_finish(
                 f"自动巡检完成: 检测={s.get('checked', 0)} 401={s.get('invalid_401', 0)} "
-                f"{quota_tail} 处理401={h401}{review_tail}"
+                f"{quota_tail} 处理401={h401}{review_tail}{rescue_tail}"
+                + ("；触发401防爆，未自动停用/删除" if auto_401_safety.get("blocked") else "")
             )
             self._log(
                 "自动巡检完成: "
                 f"checked={s.get('checked', 0)} bad401={s.get('invalid_401', 0)} bad_quota={s.get('invalid_quota', 0)} "
                 f"quota_ran={'yes' if s.get('quota_ran') else 'no'} "
-                f"handled401={h401} review401={len(review_mark_401)} handled_quota={hq} | "
+                f"handled401={h401} review401={len(review_mark_401)} handled_quota={hq} "
+                f"rescue_recovered={rescue.get('recovered', 0)} rescue_archived={rescue.get('archived', 0)} | "
+                + (
+                    f"safety_blocked=yes bad_ratio={auto_401_safety.get('bad_ratio_percent')} "
+                    f"unknown_ratio={auto_401_safety.get('unknown_ratio_percent')} | "
+                    if auto_401_safety.get("blocked") else ""
+                )
                 + self._status_summary_text()
             )
             return result
@@ -3516,10 +4463,17 @@ class PanelState:
 
             with self.lock:
                 bad401 = [x.get("name") for x in self.rows if x.get("invalid_401") and not x.get("disabled")]
-            auto_401_plan = self._plan_auto_401_handling(bad401, rt)
-            action_401 = list(auto_401_plan.get("action_names") or [])
-            review_only_401 = list(auto_401_plan.get("review_only_names") or [])
-            review_mark_401 = list(bad401) if rt["auto_401"] == "mark" else review_only_401
+            auto_401_safety = dict(s.get("auto_401_safety") or {})
+            if auto_401_safety.get("blocked"):
+                auto_401_plan = {"action_names": [], "review_only_names": list(bad401), "reason_counts": {}}
+                action_401 = []
+                review_only_401 = list(bad401)
+                review_mark_401 = list(bad401)
+            else:
+                auto_401_plan = self._plan_auto_401_handling(bad401, rt)
+                action_401 = list(auto_401_plan.get("action_names") or [])
+                review_only_401 = list(auto_401_plan.get("review_only_names") or [])
+                review_mark_401 = list(bad401) if rt["auto_401"] == "mark" else review_only_401
             if review_mark_401:
                 self._record_401_review_entries(review_mark_401, source="auto_401_mark", status_code=401)
             self._progress_set_extra(**self._live_counts(), invalid_401=len(bad401))
@@ -3538,11 +4492,18 @@ class PanelState:
             self._progress_finish(
                 f"自动401检测完成: 检测={s.get('checked', 0)} 401={s.get('invalid_401', 0)} "
                 f"处理401={h401}" + (f" 待复核401={len(review_mark_401)}" if review_mark_401 else "")
+                + ("；触发401防爆，未自动停用/删除" if auto_401_safety.get("blocked") else "")
             )
             self._log(
                 "自动401检测完成: "
                 f"checked={s.get('checked', 0)} bad401={s.get('invalid_401', 0)} "
-                f"handled401={h401} review401={len(review_mark_401)} | {self._status_summary_text()}"
+                f"handled401={h401} review401={len(review_mark_401)} | "
+                + (
+                    f"safety_blocked=yes bad_ratio={auto_401_safety.get('bad_ratio_percent')} "
+                    f"unknown_ratio={auto_401_safety.get('unknown_ratio_percent')} | "
+                    if auto_401_safety.get("blocked") else ""
+                )
+                + self._status_summary_text()
             )
             return result
         except Exception as e:
@@ -3569,6 +4530,7 @@ class PanelState:
                 self.rows = sorted(out, key=lambda x: (x.get("name") or "").lower())
             if stale_reason_names:
                 self._clear_disabled_reason_entries(stale_reason_names)
+                self._clear_review_401_entries(stale_reason_names)
 
         c = self._cands(names, include_closed=False)
         if not c:
@@ -3612,6 +4574,7 @@ class PanelState:
             self._progress_set_extra(**self._live_counts())
 
         bad401 = [x for x in all_probe if x.get("invalid_401")]
+        auto_401_safety = self._auto_401_safety_summary(all_probe, rt)
         self.ns["write_json_file"](self._out_path(self.conf.get("output") or self.ns["DEFAULT_OUTPUT"]), bad401)
         badq = [x for x in all_quota if x.get("invalid_quota")]
         if quota_should_run:
@@ -3619,10 +4582,14 @@ class PanelState:
             if mark_quota_run:
                 self._mark_quota_check_run()
             quota_schedule = self._quota_check_schedule(rt)
+        invalid_quota_names, invalid_quota_limit_only_names = self._collect_quota_action_names(all_quota)
         return {
             "checked": len(c),
             "invalid_401": len(bad401),
             "invalid_quota": len(badq),
+            "invalid_quota_names": invalid_quota_names,
+            "invalid_quota_limit_only_names": invalid_quota_limit_only_names,
+            "auto_401_safety": auto_401_safety,
             "quota_ran": bool(quota_should_run),
             "quota_disabled": False,
             "quota_next_ts": float(quota_schedule.get("next_ts") or 0),
@@ -3647,6 +4614,7 @@ class PanelState:
         if ok:
             self._clear_disabled_reason_entries(sorted(ok))
             self._clear_review_401_entries(sorted(ok))
+            self._db_sync_rows(mark_missing=True)
         self._record_delete_event(source, len(ok))
         return len(ok)
 
@@ -3666,6 +4634,7 @@ class PanelState:
         ok_names = sorted(x for x in ok if x)
         if ok_names:
             self._record_disabled_reasons(ok_names, source=source or "manual_close", status_code=401 if source == "auto_401_close" else 0)
+            self._db_sync_rows(names=ok_names)
         if source == "auto_401_close":
             self._record_delete_event(source, len(ok))
         if source == "auto_401_close" and ok_names:
@@ -3753,6 +4722,8 @@ class WebState:
         self._auto_last_401_run_at = {}
         self._auto_next_frontier_run = {}
         self._auto_last_frontier_run_at = {}
+        self._run_gate = threading.Lock()
+        self._run_gate_meta = {}
         self.delete_history_path = _delete_history_path(config_path)
         _ensure_delete_history_file(self.delete_history_path)
         with self.lock:
@@ -3774,6 +4745,73 @@ class WebState:
     @staticmethod
     def _next_auto_401_ts(interval_minutes, now_ts=None):
         return float(now_ts or time.time()) + max(60.0, float(_i(interval_minutes, 30, 1, 1440) * 60))
+
+    @staticmethod
+    def _run_gate_op_label(op):
+        return {
+            "refresh": "刷新账号列表",
+            "db_sync": "同步状态库",
+            "check_401": "401检测",
+            "check_quota": "额度检测",
+            "check_all": "联合检测",
+            "frontier_quota": "前沿额度检测",
+            "frontier_quota_check": "前沿额度检测",
+            "quota_recheck_due": "到点恢复检查",
+            "rescue_401": "401救援",
+            "manual_patrol": "手动大巡检",
+            "daily_big_patrol": "大巡检",
+            "auto_check_401": "自动401检测",
+            "quota_reset_recovery": "到点恢复检查",
+            "close": "关闭账号",
+            "recover_closed": "恢复已关闭",
+            "add_standby": "加入备用池",
+            "remove_standby": "备用转活跃",
+            "delete": "永久删除",
+            "auto_start": "启动自动调度",
+        }.get(str(op or "").strip(), str(op or "").strip() or "任务")
+
+    def _run_gate_claim(self, op, *, source="manual", panel_id="", panel_name="", wait=False, stop_event=None, poll_seconds=0.5):
+        op = str(op or "").strip()
+        panel_id = str(panel_id or "").strip()
+        panel_name = str(panel_name or "").strip()
+        while True:
+            acquired = self._run_gate.acquire(blocking=False)
+            if acquired:
+                with self.lock:
+                    self._run_gate_meta = {
+                        "op": op,
+                        "op_label": self._run_gate_op_label(op),
+                        "source": str(source or "").strip() or "manual",
+                        "panel_id": panel_id,
+                        "panel_name": panel_name,
+                        "started_at": int(time.time()),
+                    }
+                return True
+            if not wait:
+                return False
+            if stop_event is not None and stop_event.wait(max(0.1, float(poll_seconds or 0.5))):
+                return False
+
+    def _run_gate_release(self):
+        with self.lock:
+            self._run_gate_meta = {}
+        try:
+            self._run_gate.release()
+        except RuntimeError:
+            pass
+
+    def _run_gate_busy_message(self):
+        with self.lock:
+            meta = dict(self._run_gate_meta or {})
+        op_label = str(meta.get("op_label") or meta.get("op") or "任务").strip() or "任务"
+        source = str(meta.get("source") or "").strip()
+        panel_name = str(meta.get("panel_name") or meta.get("panel_id") or "").strip()
+        tail = f"（{panel_name}）" if panel_name else ""
+        if source == "auto":
+            return f"自动任务正在执行：{op_label}{tail}，请稍后再试。"
+        if source == "manual":
+            return f"已有手动任务正在执行：{op_label}{tail}，请稍后再试。"
+        return f"已有任务正在执行：{op_label}{tail}，请稍后再试。"
 
     def _run_priority_sync_ssh(self, panel_id=None):
         script_path = "/app/priority_sync_ssh.py"
@@ -4108,12 +5146,21 @@ class WebState:
         panels = {}
         for pid, panel in panel_defs.items():
             next_recovery_at = 0
+            next_rescue_at = 0
+            rescue_due_count = 0
             state = states.get(pid)
             if running and panel.get("enabled") is not False and state is not None:
                 try:
                     next_recovery_at = int(float((state.quota_reset_recovery_plan(time.time()) or {}).get("next_ts") or 0))
                 except Exception:
                     next_recovery_at = 0
+                try:
+                    rescue_plan = state.rescue_401_plan(time.time()) or {}
+                    rescue_due_count = int(rescue_plan.get("due_count") or 0)
+                    next_rescue_at = int(float(rescue_plan.get("next_ts") or 0))
+                except Exception:
+                    next_rescue_at = 0
+                    rescue_due_count = 0
             candidates = []
             if next_run.get(pid):
                 candidates.append(("big_patrol", int(next_run.get(pid) or 0)))
@@ -4123,6 +5170,8 @@ class WebState:
                 candidates.append(("frontier_quota", int(next_frontier.get(pid) or 0)))
             if next_recovery_at:
                 candidates.append(("quota_recovery", int(next_recovery_at or 0)))
+            if next_rescue_at:
+                candidates.append(("401_rescue", int(next_rescue_at or 0)))
             candidates = [(kind, ts) for kind, ts in candidates if ts > 0]
             task_stack = [
                 {"kind": str(kind), "at": int(ts)}
@@ -4140,6 +5189,8 @@ class WebState:
                 "next_401_run_at": int(next_401.get(pid) or 0),
                 "next_frontier_run_at": int(next_frontier.get(pid) or 0),
                 "next_recovery_at": int(next_recovery_at or 0),
+                "next_401_rescue_at": int(next_rescue_at or 0),
+                "401_rescue_due_count": int(rescue_due_count or 0),
                 "last_run_at": int(last_run.get(pid) or 0),
                 "last_401_run_at": int(last_401.get(pid) or 0),
                 "last_frontier_run_at": int(last_frontier.get(pid) or 0),
@@ -4355,6 +5406,7 @@ class WebState:
         }
         return pub
 
+
     def delete_stats_snapshot(self):
         with self.lock:
             panel_defs = {str(pid): dict(panel or {}) for pid, panel in self.panel_defs.items()}
@@ -4563,10 +5615,10 @@ class WebState:
         return {"checked": checked, "invalid_401": invalid_401, "invalid_quota": invalid_quota, "quota_disabled": quota_disabled}
 
     def frontier_quota_check(self, limit=AUTO_FRONTIER_QUOTA_LIMIT, panel_id=None):
-        panels = self._select_target_panels({}, allow_all=not bool(panel_id), panel_id=panel_id)
+        panels = self._select_target_panels({}, allow_all=True, panel_id=panel_id)
         if not panels:
-            return {"selected": 0, "checked": 0, "invalid_quota": 0, "priority_updated": 0, "error_count": 0}
-        totals = {"selected": 0, "checked": 0, "invalid_quota": 0, "priority_updated": 0, "error_count": 0}
+            return {"selected": 0, "checked": 0, "invalid_quota": 0, "priority_updated": 0, "quota_action": "mark", "quota_closed": 0, "quota_deleted": 0, "handled_quota": 0, "error_count": 0}
+        totals = {"selected": 0, "checked": 0, "invalid_quota": 0, "priority_updated": 0, "quota_action": "", "quota_closed": 0, "quota_deleted": 0, "handled_quota": 0, "error_count": 0}
         try:
             for idx, total, pid, panel, state, _ in panels:
                 self._set_active_panel(pid, idx, total)
@@ -4575,13 +5627,24 @@ class WebState:
                 totals["checked"] += int(result.get("checked") or 0)
                 totals["invalid_quota"] += int(result.get("invalid_quota") or 0)
                 totals["priority_updated"] += int(result.get("priority_updated") or 0)
+                totals["quota_closed"] += int(result.get("quota_closed") or 0)
+                totals["quota_deleted"] += int(result.get("quota_deleted") or 0)
+                totals["handled_quota"] += int(result.get("handled_quota") or 0)
                 totals["error_count"] += len(result.get("errors") or [])
+                mode = str(result.get("quota_action") or "").strip()
+                if mode:
+                    if not totals["quota_action"]:
+                        totals["quota_action"] = mode
+                    elif totals["quota_action"] != mode:
+                        totals["quota_action"] = "mixed"
         finally:
             self._clear_active_panel()
+        if not totals["quota_action"]:
+            totals["quota_action"] = "mark"
         return totals
 
     def quota_recheck_due(self, limit=500, panel_id=None):
-        panels = self._select_target_panels({}, allow_all=not bool(panel_id), panel_id=panel_id)
+        panels = self._select_target_panels({}, allow_all=True, panel_id=panel_id)
         if not panels:
             return {"selected": 0, "checked": 0, "recovered": 0, "still_quota": 0, "priority_updated": 0, "error_count": 0}
         totals = {"selected": 0, "checked": 0, "recovered": 0, "still_quota": 0, "priority_updated": 0, "error_count": 0}
@@ -4598,6 +5661,61 @@ class WebState:
         finally:
             self._clear_active_panel()
         return totals
+
+    def rescue_401_queue(self, force=False, limit=None, panel_id=None):
+        panels = self._select_target_panels({}, allow_all=True, panel_id=panel_id)
+        if not panels:
+            return {
+                "candidates": 0,
+                "checked": 0,
+                "recovered": 0,
+                "archived": 0,
+                "retry_later": 0,
+                "ambiguous": 0,
+                "missing_remote": 0,
+                "backup_failed": 0,
+                "delete_failed": 0,
+                "error_count": 0,
+                "panel_results": [],
+            }
+        totals = {
+            "candidates": 0,
+            "checked": 0,
+            "recovered": 0,
+            "archived": 0,
+            "retry_later": 0,
+            "ambiguous": 0,
+            "missing_remote": 0,
+            "backup_failed": 0,
+            "delete_failed": 0,
+            "error_count": 0,
+        }
+        panel_results = []
+        try:
+            for idx, total, pid, panel, state, _ in panels:
+                self._set_active_panel(pid, idx, total)
+                try:
+                    result = state.rescue_401_queue(force=force, limit=limit, track_progress=True)
+                    panel_results.append({
+                        "panel_id": pid,
+                        "panel_name": panel.get("name") or pid,
+                        "ok": True,
+                        "summary": result,
+                    })
+                    for key in totals:
+                        if key != "error_count":
+                            totals[key] += int(result.get(key) or 0)
+                except Exception as exc:
+                    totals["error_count"] += 1
+                    panel_results.append({
+                        "panel_id": pid,
+                        "panel_name": panel.get("name") or pid,
+                        "ok": False,
+                        "error": str(exc),
+                    })
+        finally:
+            self._clear_active_panel()
+        return {**totals, "panel_results": panel_results}
 
     def close(self, selected_rows, track_progress=False, panel_id=None):
         groups = self._group_selected(selected_rows)
@@ -4807,6 +5925,16 @@ class WebState:
                     next_401 = dict(self._auto_next_401_run)
                     next_frontier = dict(self._auto_next_frontier_run)
 
+                def claim_auto_gate(op, pid, panel):
+                    return self._run_gate_claim(
+                        op,
+                        source="auto",
+                        panel_id=pid,
+                        panel_name=str((panel or {}).get("name") or pid).strip(),
+                        wait=True,
+                        stop_event=self.auto_stop,
+                    )
+
                 due_401 = [(idx, total, pid, panel, state) for idx, total, pid, panel, state in current_panels if float(next_401.get(pid, now + 1)) <= now]
                 if due_401:
                     cycle_results = []
@@ -4814,6 +5942,8 @@ class WebState:
                         if self.auto_stop.is_set():
                             break
                         self._set_active_panel(pid, idx, total)
+                        if not claim_auto_gate("auto_check_401", pid, panel):
+                            break
                         try:
                             result = state._auto_401_once()
                             cycle_results.append({
@@ -4841,6 +5971,8 @@ class WebState:
                                 run_at = time.time()
                                 self._auto_last_401_run_at[pid] = run_at
                                 self._auto_next_401_run[pid] = self._next_auto_401_ts(state._runtime(False)["auto_intv"], run_at)
+                        finally:
+                            self._run_gate_release()
                     with self.lock:
                         self.auto_last = {"trigger": "auto_check_401", "panels": cycle_results, "updated_at": int(time.time())}
                     self._clear_active_panel()
@@ -4853,6 +5985,8 @@ class WebState:
                         if self.auto_stop.is_set():
                             break
                         self._set_active_panel(pid, idx, total)
+                        if not claim_auto_gate("daily_big_patrol", pid, panel):
+                            break
                         try:
                             result = state._auto_once()
                             cycle_results.append({
@@ -4882,11 +6016,16 @@ class WebState:
                                 run_at = time.time()
                                 self._auto_last_run_at[pid] = run_at
                                 self._auto_next_run[pid] = self._next_big_patrol_ts(run_at)
+                        finally:
+                            self._run_gate_release()
                     for item in cycle_results:
                         if not item.get("ok"):
                             continue
                         pid = str(item.get("panel_id") or "").strip()
                         panel_name = str(item.get("panel_name") or pid).strip()
+                        panel_meta = self.panel_defs.get(pid) or {"name": panel_name}
+                        if not claim_auto_gate("daily_big_patrol", pid, panel_meta):
+                            break
                         try:
                             priority_sync = self._run_priority_sync_ssh(panel_id=pid)
                             item["priority_sync"] = {"ok": True, **priority_sync}
@@ -4894,6 +6033,8 @@ class WebState:
                             item["priority_sync"] = {"ok": False, "error": str(sync_exc)}
                             with self.lock:
                                 self.auto_status = f"部分异常: {panel_name}: {sync_exc}"
+                        finally:
+                            self._run_gate_release()
                     with self.lock:
                         self.auto_last = {"trigger": "daily_big_patrol", "panels": cycle_results, "updated_at": int(time.time())}
                     self._clear_active_panel()
@@ -4901,6 +6042,8 @@ class WebState:
 
                 recovery_due = []
                 next_recovery = []
+                rescue_due = []
+                next_rescue = []
                 for idx, total, pid, panel, state in current_panels:
                     try:
                         plan = state.quota_reset_recovery_plan(now)
@@ -4912,6 +6055,16 @@ class WebState:
                         recovery_due.append((idx, total, pid, panel, state, due_names))
                     elif next_ts > 0:
                         next_recovery.append((next_ts, idx, total, pid, panel, state))
+                    try:
+                        rescue_plan = state.rescue_401_plan(now)
+                    except Exception as e:
+                        rescue_plan = {"enabled": False, "due_names": [], "next_ts": 0.0, "error": str(e)}
+                    rescue_due_names = list(rescue_plan.get("due_names") or [])
+                    rescue_next_ts = float(rescue_plan.get("next_ts") or 0)
+                    if rescue_due_names:
+                        rescue_due.append((idx, total, pid, panel, state, rescue_due_names))
+                    elif rescue_next_ts > 0:
+                        next_rescue.append((rescue_next_ts, idx, total, pid, panel, state))
 
                 if recovery_due:
                     cycle_results = []
@@ -4919,6 +6072,8 @@ class WebState:
                         if self.auto_stop.is_set():
                             break
                         self._set_active_panel(pid, idx, total)
+                        if not claim_auto_gate("quota_reset_recovery", pid, panel):
+                            break
                         try:
                             result = state.auto_recover_quota_reset_accounts(due_names, now_ts=now)
                             cycle_results.append({
@@ -4940,8 +6095,47 @@ class WebState:
                             })
                             with self.lock:
                                 self.auto_status = f"部分异常: {panel.get('name') or pid}: {e}"
+                        finally:
+                            self._run_gate_release()
                     with self.lock:
                         self.auto_last = {"trigger": "quota_reset_recovery", "panels": cycle_results, "updated_at": int(time.time())}
+                    self._clear_active_panel()
+                    continue
+
+                if rescue_due:
+                    cycle_results = []
+                    for idx, total, pid, panel, state, due_names in rescue_due:
+                        if self.auto_stop.is_set():
+                            break
+                        self._set_active_panel(pid, idx, total)
+                        if not claim_auto_gate("rescue_401", pid, panel):
+                            break
+                        try:
+                            result = state.rescue_401_queue(now_ts=now, force=False, track_progress=True)
+                            cycle_results.append({
+                                "panel_id": pid,
+                                "panel_name": panel.get("name") or pid,
+                                "ok": True,
+                                "trigger": "401_rescue",
+                                "due_count": len(due_names),
+                                "summary": result,
+                            })
+                            with self.lock:
+                                self.auto_status = "运行中"
+                        except Exception as e:
+                            cycle_results.append({
+                                "panel_id": pid,
+                                "panel_name": panel.get("name") or pid,
+                                "ok": False,
+                                "trigger": "401_rescue",
+                                "error": str(e),
+                            })
+                            with self.lock:
+                                self.auto_status = f"部分异常: {panel.get('name') or pid}: {e}"
+                        finally:
+                            self._run_gate_release()
+                    with self.lock:
+                        self.auto_last = {"trigger": "401_rescue", "panels": cycle_results, "updated_at": int(time.time())}
                     self._clear_active_panel()
                     continue
 
@@ -4952,8 +6146,10 @@ class WebState:
                         if self.auto_stop.is_set():
                             break
                         self._set_active_panel(pid, idx, total)
+                        if not claim_auto_gate("frontier_quota", pid, panel):
+                            break
                         try:
-                            result = state.frontier_quota_check(limit=AUTO_FRONTIER_QUOTA_LIMIT)
+                            result = state.frontier_quota_check(limit=None)
                             cycle_results.append({
                                 "panel_id": pid,
                                 "panel_name": panel.get("name") or pid,
@@ -4979,6 +6175,8 @@ class WebState:
                                 run_at = time.time()
                                 self._auto_last_frontier_run_at[pid] = run_at
                                 self._auto_next_frontier_run[pid] = self._next_frontier_quota_ts(run_at)
+                        finally:
+                            self._run_gate_release()
                     with self.lock:
                         self.auto_last = {"trigger": "frontier_quota", "panels": cycle_results, "updated_at": int(time.time())}
                     self._clear_active_panel()
@@ -5027,12 +6225,23 @@ class WebState:
                         next_extra = {"panel_name": next_panel.get("name") or next_pid}
                         next_kind = "quota_recovery"
 
+                if next_rescue:
+                    rescue_ts, _, _, rescue_pid, rescue_panel, _ = min(next_rescue, key=lambda item: item[0])
+                    if rescue_ts < next_event_ts:
+                        next_pid = rescue_pid
+                        next_panel = rescue_panel
+                        next_event_ts = float(rescue_ts)
+                        next_message = f"下次401救援: {next_panel.get('name') or next_pid}，{{left}}秒后"
+                        next_extra = {"panel_name": next_panel.get("name") or next_pid}
+                        next_kind = "401_rescue"
+
                 left = max(1, int(next_event_ts - now))
                 next_event_label = {
                     "auto_check_401": "401检测",
                     "daily_big_patrol": "大巡检",
                     "frontier_quota": "前沿额度检测",
                     "quota_recovery": "到点恢复检查",
+                    "401_rescue": "401救援",
                 }.get(next_kind, next_kind)
                 self._clear_active_panel()
                 self._own_progress_start(
@@ -5371,36 +6580,22 @@ tbody td{border-bottom:1px solid #f8ddeb;padding:10px 8px;overflow:hidden;text-o
 .panel-manager-empty{border:1px dashed #ebb8cd;background:#fff8fc;border-radius:14px;padding:18px;color:#8a5d73;line-height:1.7}
 .panel-editor .row{margin-top:8px}
 .panel-editor .err{min-height:18px;color:#d73662;font-size:13px}
-.task-stack-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.task-stack-card{border:1px solid var(--line2);background:linear-gradient(180deg,#fffdfd,#fff3f8);border-radius:16px;padding:14px 16px;box-shadow:var(--shadow-soft);display:flex;flex-direction:column;gap:10px}
-.task-stack-card.current{border-color:#ff9ec4;box-shadow:0 12px 24px rgba(255,90,152,.16)}
-.task-stack-card.disabled{opacity:.72}
-.task-stack-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
-.task-stack-title{font-size:15px;font-weight:800;color:#5a3146}
-.task-stack-badges{display:flex;gap:6px;flex-wrap:wrap}
-.task-stack-badge{display:inline-flex;align-items:center;padding:3px 8px;border-radius:999px;font-size:12px;border:1px solid #f2bfd2;background:#fff4fa;color:#b24b79}
-.task-stack-badge.current{background:#ffe0ef;border-color:#ff9cc4;color:#b34072}
-.task-stack-badge.ok{background:#eefbf4;border-color:#b7e8c8;color:#2b7b4f}
-.task-stack-badge.off{background:#f8f1f5;border-color:#ead8e1;color:#8f6b7c}
-.task-stack-next{font-size:13px;color:#8a5d73;line-height:1.5}
-.task-stack-list{display:flex;flex-direction:column;gap:8px}
-.task-stack-item{display:grid;grid-template-columns:46px minmax(0,1fr);gap:8px;padding:8px 10px;border:1px solid rgba(240,200,218,.75);background:rgba(255,255,255,.92);border-radius:12px}
-.task-stack-item.kind-big_patrol{border-color:#f6c5d8;background:linear-gradient(180deg,#fff9fc,#fff1f7)}
-.task-stack-item.kind-frontier_quota{border-color:#b7e8c8;background:linear-gradient(180deg,#f9fffb,#eefbf4)}
-.task-stack-item.kind-quota_recovery{border-color:#f4d0aa;background:linear-gradient(180deg,#fffaf6,#fff3e9)}
-.task-stack-item.is-next{box-shadow:0 8px 18px rgba(255,90,152,.10)}
-.task-stack-order{font-size:12px;color:#b24b79;font-weight:700}
-.task-stack-kind{font-size:13px;font-weight:700;color:#5a3146}
-.task-stack-time{font-size:12px;color:#8a5d73;line-height:1.45}
-.task-stack-foot{font-size:12px;color:#9a6b81;line-height:1.55}
 .delete-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
 .delete-card{border:1px solid var(--line2);background:linear-gradient(180deg,#fffdfd,#fff2f8);border-radius:16px;padding:14px 16px;min-height:96px;box-shadow:var(--shadow-soft);animation:cardIn .3s ease}
 .delete-card .k{font-size:12px;color:#8a5d73}
 .delete-card .v{margin-top:6px;font-size:26px;font-weight:800;color:#c24f83}
 .delete-card .s{margin-top:6px;font-size:12px;line-height:1.45;color:#9a6b81}
+.insights-grid{display:grid;grid-template-columns:1.08fr 1fr 1fr;gap:12px;align-items:stretch}
+.chart-card{border:1px solid var(--line2);background:linear-gradient(180deg,rgba(255,255,255,.9),rgba(255,244,249,.78));border-radius:18px;padding:14px 16px;min-height:214px;box-shadow:var(--shadow-soft);position:relative;overflow:hidden}
+.chart-card::before{content:"";position:absolute;inset:-40% -30% auto auto;width:180px;height:180px;border-radius:999px;background:radial-gradient(circle,rgba(255,122,169,.18),transparent 66%);pointer-events:none}.chart-card>*{position:relative}
+.chart-card.wide{grid-column:span 2}.chart-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start;margin-bottom:12px}.chart-title{font-size:15px;font-weight:800;color:#2f4056}.chart-sub{font-size:12px;color:#8a5d73;line-height:1.45;margin-top:3px}.chart-meta{font-size:12px;color:#6d879a;background:rgba(255,255,255,.56);border:1px solid rgba(255,255,255,.32);padding:4px 8px;border-radius:999px;white-space:nowrap}
+.donut-wrap{display:flex;align-items:center;gap:14px}.donut-viz{width:132px;height:132px;border-radius:50%;background:conic-gradient(var(--donut,rgba(120,150,170,.28)));box-shadow:inset 0 0 0 1px rgba(255,255,255,.55),0 14px 28px rgba(24,56,82,.12);position:relative;flex:0 0 auto}.donut-viz::after{content:"";position:absolute;inset:18px;border-radius:50%;background:linear-gradient(180deg,rgba(255,255,255,.86),rgba(238,247,252,.66));box-shadow:inset 0 1px 0 rgba(255,255,255,.7)}.donut-center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:2}.donut-center .big{font-size:26px;font-weight:900;color:#15324a}.donut-center .small{font-size:12px;color:#607a8e}.chart-legend{display:flex;flex-direction:column;gap:7px;min-width:0}.legend-item{display:flex;align-items:center;gap:8px;font-size:12px;color:#557284}.legend-dot{width:10px;height:10px;border-radius:999px;flex:0 0 auto}.legend-label{min-width:58px}.legend-value{font-weight:800;color:#17324b}
+.bar-list{display:flex;flex-direction:column;gap:9px}.bar-row{display:grid;grid-template-columns:52px minmax(0,1fr) 44px;gap:8px;align-items:center}.bar-label{font-size:12px;font-weight:800;color:#35546a}.bar-track{height:11px;border-radius:999px;background:rgba(120,150,170,.15);overflow:hidden;box-shadow:inset 0 1px 2px rgba(24,56,82,.08)}.bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#55a9e8,#2e6f9f);min-width:2px}.bar-value{text-align:right;font-size:12px;font-weight:800;color:#17324b}.mini-bars{display:grid;grid-template-columns:repeat(5,1fr);gap:9px;align-items:end;min-height:114px;margin-top:8px}.mini-bar{display:flex;flex-direction:column;align-items:center;gap:7px}.mini-bar-stick{width:100%;min-height:8px;border-radius:12px 12px 5px 5px;background:linear-gradient(180deg,#ff8ab5,#4f8fbe);box-shadow:0 8px 18px rgba(24,56,82,.12)}.mini-bar-label{font-size:11px;color:#607a8e;text-align:center}.mini-bar-value{font-size:13px;font-weight:900;color:#17324b}.ops-kpi-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:10px 0 12px}.ops-kpi{border:1px solid rgba(255,255,255,.3);background:linear-gradient(180deg,rgba(255,255,255,.58),rgba(221,237,247,.24));border-radius:14px;padding:10px 11px;box-shadow:inset 0 1px 0 rgba(255,255,255,.35)}.ops-kpi .k{font-size:11px;color:#607a8e;letter-spacing:.06em}.ops-kpi .v{margin-top:4px;font-size:22px;line-height:1;font-weight:900;color:#163149}.ops-kpi .s{margin-top:5px;font-size:11px;color:#6d879a;line-height:1.35}.ops-meter{height:12px;border-radius:999px;background:linear-gradient(90deg,#3fc58b var(--ok,0%),rgba(255,255,255,.46) var(--ok,0%));box-shadow:inset 0 1px 2px rgba(24,56,82,.10),0 10px 18px rgba(24,56,82,.08);overflow:hidden}.ops-next{margin-top:10px;border:1px solid rgba(255,255,255,.3);background:rgba(255,255,255,.42);border-radius:14px;padding:10px 12px;color:#557284;font-size:12px;line-height:1.55}.chart-empty{padding:22px 0;color:#6d879a;line-height:1.7;text-align:center}
+
+.details-collapsed #deleteStatsSection,.details-collapsed #priorityStatsSection,.details-collapsed #filtersSection,.details-collapsed #accountsTableSection{display:none}.actions-section.collapsed .actions-fold{display:none}.actions-section.collapsed{padding-bottom:8px}.actions-fold{margin-top:8px}.action-summary{display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap}.action-summary .note{margin:0;flex:1 1 260px}.display-mode .select-col,.display-mode td.select-cell{display:none}.display-mode tbody tr{cursor:default}.actions-open tbody tr{cursor:pointer}.display-mode tbody tr.sel td{background:rgba(255,255,255,.98)}
 @keyframes cardIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
-@media (max-width:980px){.row{grid-template-columns:repeat(6,minmax(80px,1fr))}.s6,.s5,.s4,.s3,.s2{grid-column:span 6}.table-wrap{max-height:45vh}.status-strip,.delete-stats,.panel-manager,.hero-grid,.task-stack-grid,.context-ribbon{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media (max-width:720px){.window{margin:10px;border-radius:18px;min-height:calc(100% - 20px)}.topline{padding:14px 14px 10px}.section{margin:0 8px 10px;padding:12px 12px 8px}.table-wrap{margin:0 8px 10px;border-radius:16px}.section-nav-wrap{padding:8px 8px 0}.status-strip,.panel-manager,.delete-stats,.hero-grid,.task-stack-grid,.context-ribbon{grid-template-columns:repeat(1,minmax(0,1fr))}#summaryLine{font-size:17px}}
+@media (max-width:980px){.row{grid-template-columns:repeat(6,minmax(80px,1fr))}.s6,.s5,.s4,.s3,.s2{grid-column:span 6}.table-wrap{max-height:45vh}.status-strip,.delete-stats,.panel-manager,.hero-grid,.context-ribbon,.insights-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:720px){.window{margin:10px;border-radius:18px;min-height:calc(100% - 20px)}.topline{padding:14px 14px 10px}.section{margin:0 8px 10px;padding:12px 12px 8px}.table-wrap{margin:0 8px 10px;border-radius:16px}.section-nav-wrap{padding:8px 8px 0}.status-strip,.panel-manager,.delete-stats,.hero-grid,.context-ribbon,.insights-grid{grid-template-columns:repeat(1,minmax(0,1fr))}.chart-card.wide{grid-column:span 1}.donut-wrap{flex-direction:column;align-items:flex-start}#summaryLine{font-size:17px}}
 </style>
 <style>
 :root{--wallpaper-image:url('/wallpapers/alpine-eva.jpg');--bg:#e9f1f6;--panel:rgba(228,240,248,.28);--panel-strong:rgba(247,251,255,.62);--line:rgba(255,255,255,.32);--line2:rgba(182,208,226,.52);--glass:rgba(255,255,255,.2);--glass-strong:rgba(255,255,255,.34);--btn:#4f8fbe;--btn2:#1f4f7c;--text:#102536;--muted:#4f687a;--thead:rgba(230,243,251,.9);--shadow:0 30px 72px rgba(15,39,60,.18);--shadow-soft:0 14px 34px rgba(18,47,72,.12)}
@@ -5434,16 +6629,16 @@ body[data-scene="glacier"]{--wallpaper-image:url('/wallpapers/glacier-morning.jp
 .btn.soft{background:linear-gradient(180deg,rgba(255,255,255,.62),rgba(218,233,243,.3));border-color:rgba(255,255,255,.32);color:#17324b;box-shadow:0 10px 22px rgba(24,56,82,.12),inset 0 1px 0 rgba(255,255,255,.44)}
 .btn.soft:hover{background:linear-gradient(180deg,rgba(255,255,255,.78),rgba(225,239,247,.4));color:#102739}
 .btn.danger{background:linear-gradient(180deg,rgba(225,116,143,.95),rgba(182,58,89,.96));border-color:rgba(255,214,224,.3);box-shadow:0 14px 26px rgba(121,31,60,.18),inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(56,11,25,.2)}
-.section,.table-wrap,.panelbar,.hero-card,.status-card,.panel-card,.task-stack-card,.delete-card,.progress-wrap,.login-card,.modal,.note{border-color:rgba(255,255,255,.28)!important;background:linear-gradient(180deg,rgba(255,255,255,.4),rgba(220,236,245,.18))!important;backdrop-filter:blur(18px) saturate(150%);box-shadow:var(--shadow-soft)!important}
+.section,.table-wrap,.panelbar,.hero-card,.status-card,.panel-card,.delete-card,.progress-wrap,.login-card,.modal,.note{border-color:rgba(255,255,255,.28)!important;background:linear-gradient(180deg,rgba(255,255,255,.4),rgba(220,236,245,.18))!important;backdrop-filter:blur(18px) saturate(150%);box-shadow:var(--shadow-soft)!important}
 .section{padding:15px 17px 11px}
 .title{color:#143149}
-.hero-card,.status-card,.delete-card,.panel-card,.task-stack-card{box-shadow:0 16px 30px rgba(18,47,72,.12),inset 0 1px 0 rgba(255,255,255,.34)!important}
-.hero-label,.status-card .k,.delete-card .k,.panelbar-title,.panel-manager-sub,.panel-card-url,.panel-card-meta,.task-stack-next,.task-stack-foot,.panel-schedule-time,.status-note,.cell-sub,.note,.panel-toggle,.login-card p{color:#537083}
-.hero-value,.status-card .v,.delete-card .v,.panel-card-title,.task-stack-title,.task-stack-kind,.panel-schedule-kind,.cell-main{color:#10283c}
-.hero-sub,.status-card .s,.delete-card .s,.task-stack-time{color:#5c778a}
+.hero-card,.status-card,.delete-card,.panel-card{box-shadow:0 16px 30px rgba(18,47,72,.12),inset 0 1px 0 rgba(255,255,255,.34)!important}
+.hero-label,.status-card .k,.delete-card .k,.panelbar-title,.panel-manager-sub,.panel-card-url,.panel-card-meta,.panel-schedule-time,.status-note,.cell-sub,.note,.panel-toggle,.login-card p{color:#537083}
+.hero-value,.status-card .v,.delete-card .v,.panel-card-title,.panel-schedule-kind,.cell-main{color:#10283c}
+.hero-sub,.status-card .s,.delete-card .s{color:#5c778a}
 .status-strip{margin-top:12px}
-.status-card.ok,.task-stack-item.kind-frontier_quota{border-color:rgba(161,224,207,.52)!important;background:linear-gradient(180deg,rgba(249,255,252,.66),rgba(229,248,239,.28))!important}
-.status-card.warn,.task-stack-item.kind-quota_recovery{border-color:rgba(244,208,170,.5)!important;background:linear-gradient(180deg,rgba(255,250,244,.7),rgba(248,236,215,.32))!important}
+.status-card.ok{border-color:rgba(161,224,207,.52)!important;background:linear-gradient(180deg,rgba(249,255,252,.66),rgba(229,248,239,.28))!important}
+.status-card.warn{border-color:rgba(244,208,170,.5)!important;background:linear-gradient(180deg,rgba(255,250,244,.7),rgba(248,236,215,.32))!important}
 .status-card.off{border-color:rgba(216,226,234,.52)!important;background:linear-gradient(180deg,rgba(250,252,254,.68),rgba(230,237,243,.24))!important}
 .table-wrap{background:linear-gradient(180deg,rgba(251,254,255,.46),rgba(221,236,245,.18))!important}
 thead th{background:linear-gradient(180deg,rgba(235,246,253,.94),rgba(215,232,243,.72));border-bottom-color:rgba(183,207,224,.48);color:#4a677c}
@@ -5471,13 +6666,12 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 .context-card .k{color:#557284}
 .context-card .v{color:#14314a}
 .context-card .s{color:#5f788b}
-.panel-badge,.task-stack-badge{border-color:rgba(255,255,255,.3);background:rgba(248,252,255,.52);color:#35546a}
-.panel-badge.active,.task-stack-badge.current{background:rgba(226,241,252,.74);border-color:rgba(144,198,233,.44);color:#20547a}
-.panel-badge.ok,.task-stack-badge.ok{background:rgba(235,248,240,.78);border-color:rgba(163,221,201,.46);color:#2c6f54}
-.panel-badge.off,.task-stack-badge.off{background:rgba(241,246,249,.7);border-color:rgba(210,223,232,.5);color:#607a8e}
-.panel-schedule-item,.task-stack-item{border-color:rgba(255,255,255,.28);background:linear-gradient(180deg,rgba(250,253,255,.62),rgba(224,238,247,.28))}
-.task-stack-item.kind-big_patrol{border-color:rgba(170,205,232,.52)!important;background:linear-gradient(180deg,rgba(242,249,255,.76),rgba(226,239,248,.34))!important}
-.task-stack-item.is-next,.panel-card.active{box-shadow:0 18px 34px rgba(24,56,82,.16),inset 0 1px 0 rgba(255,255,255,.38)!important}
+.panel-badge{border-color:rgba(255,255,255,.3);background:rgba(248,252,255,.52);color:#35546a}
+.panel-badge.active{background:rgba(226,241,252,.74);border-color:rgba(144,198,233,.44);color:#20547a}
+.panel-badge.ok{background:rgba(235,248,240,.78);border-color:rgba(163,221,201,.46);color:#2c6f54}
+.panel-badge.off{background:rgba(241,246,249,.7);border-color:rgba(210,223,232,.5);color:#607a8e}
+.panel-schedule-item{border-color:rgba(255,255,255,.28);background:linear-gradient(180deg,rgba(250,253,255,.62),rgba(224,238,247,.28))}
+.panel-card.active{box-shadow:0 18px 34px rgba(24,56,82,.16),inset 0 1px 0 rgba(255,255,255,.38)!important}
 .delete-card .v{color:#17324b}
 .status-chip{border-color:transparent;box-shadow:inset 0 1px 0 rgba(255,255,255,.36)}
 .status-active{background:rgba(232,248,240,.82);color:#2a7356;border-color:rgba(160,221,200,.48)}
@@ -5537,7 +6731,7 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 <div class="field s3"><label>账号类型筛选</label><input id="target_type"></div>
 <div class="field s3"><label>Provider 筛选</label><input id="provider"></div>
 <div class="field s6"><label>ChatGPT Account ID (可选)</label><input id="chatgpt_account_id"></div>
-<div class="s6 note" style="color:#a45a18">当前额度策略以本地状态库和优先级分层为准：401 保持停用核查；额度耗尽账号保持启用，但会下调到最低优先级层，避免影响前沿服务质量。</div>
+<div class="s6 note" style="color:#a45a18">当前额度策略以本地状态库和优先级分层为准：401 保持停用核查；额度耗尽账号会按配置执行“关闭 / 删除 / 仅标记降级”，避免继续冲击前沿窗口。</div>
 </div></div>
 <div class="section"><div class="title">自动调度设置</div><div class="row">
 <div class="field s2" style="display:none"><label>巡检间隔 (分钟)</label><input id="auto_check_interval_minutes" type="number"></div>
@@ -5546,11 +6740,16 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 <div class="field s4" style="display:none"><label><input id="auto_allow_closed_scan" type="checkbox" style="width:auto;height:auto">不足时允许从已关闭账号补齐</label></div>
 <div class="field s4"><label><input id="auto_recover_quota_reset" type="checkbox" style="width:auto;height:auto">额度重置后自动尝试恢复</label></div>
 <div class="s4" style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="btnManualPatrol">立即执行一轮</button><button class="btn" id="btnAutoStart">启动自动调度</button><button class="btn" id="btnAutoStop">停止</button></div>
-</div><div class="note" style="color:#a45a18">自动调度已改为固定节拍：东八区每日 03:30 执行一次大巡检（401 + 全量额度检测），401 巡检每 120 分钟一次，前沿额度检测每 30 分钟一次、只检查优先级最高的前 10 个账号；到达 reset 时间后，再单独执行“到点恢复检查”。</div><div class="note" id="autoLine">自动调度状态: 未启动</div></div>
+</div><div class="note" style="color:#a45a18">自动调度已改为固定节拍：东八区每日 03:30 执行一次大巡检（401 + 全量额度检测），401 巡检每 240 分钟一次，前沿额度检测每 30 分钟一次；401救援队列每天到点复查，满7天仍401会备份归档。到达 reset 时间后，再单独执行“到点恢复检查”。</div><div class="note" id="autoLine">自动调度状态: 未启动</div></div>
 </div>
-<div class="section section-anchor" id="taskStackSection"><div class="title">自动任务栈</div>
-<div class="task-stack-grid" id="taskStackGrid"></div>
-<div class="note" id="taskStackLine">任务栈加载中...</div>
+<div class="section section-anchor" id="insightsSection">
+<div class="title-row"><div><div class="title">数据大盘</div><div class="panel-manager-sub" id="insightsScope">账号状态、优先级分层与 401 核查概览。</div></div><div class="title-actions"><button class="btn soft" id="btnToggleDetails">展开详细数据</button></div></div>
+<div class="insights-grid">
+<div class="chart-card" id="healthChartCard"></div>
+<div class="chart-card" id="priorityChartCard"></div>
+<div class="chart-card" id="issueChartCard"></div>
+<div class="chart-card" id="opsChartCard"></div>
+</div>
 </div>
 <div class="section section-anchor" id="deleteStatsSection"><div class="title-row"><div class="title">401统计</div><div class="title-actions"><button class="btn soft" id="btnExportCredentialIssue">导出全部过期</button><button class="btn soft" id="btnExportDeactivated">导出全部 deactive</button></div></div>
 <div class="delete-stats" id="deleteStatsGrid"></div>
@@ -5561,37 +6760,37 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 <div class="delete-stats" id="priorityStatsGrid"></div>
 <div class="note" id="priorityStatsLine">优先级统计加载中...</div>
 </div>
-<div class="section section-anchor" id="quotaStatsSection"><div class="title">额度相关</div>
-<div class="delete-stats" id="quotaStatsGrid"></div>
-<div class="note" id="quotaStatsLine">额度统计加载中...</div>
-</div>
 <div class="section section-anchor" id="filtersSection"><div class="title">筛选与搜索</div><div class="row">
 <div class="field s4"><label>关键词</label><input id="keyword" placeholder="账号/邮箱/错误信息"></div>
-<div class="field s2"><label>状态筛选</label><select id="statusFilter"><option value="all">全部</option><option value="standby">备用 / 已停用(备用)</option><option value="active">活跃</option><option value="unknown">未知</option><option value="closed">已停用(普通)</option><option value="invalid_401">401相关 / 已停用(401)</option><option value="invalid_quota">额度相关 / 优先级低层</option></select></div>
-<div class="s6 note">提示: 双击表格行可切换勾选状态。切换上方 CPA 工作区后，当前页面的参数、列表和手动操作都会跟着切换到对应面板。</div></div></div>
-<div class="section section-anchor" id="actionsSection"><div class="title">批量操作</div>
-<div class="ops"><button class="btn" id="btnSelectAll">全选</button><button class="btn" id="btnSelectNone">取消全选</button><button class="btn" id="btnCheck401">检测401无效</button><button class="btn" id="btnCheckQuota">检测额度</button><button class="btn" id="btnCheckAll">检测（401+额度）</button><button class="btn" id="btnFrontierQuota">前沿额度检测</button><button class="btn" id="btnQuotaRecheckDue">到点恢复检查</button><button class="btn soft" id="btnDbSync">同步状态库</button><button class="btn" id="btnClose">关闭选中账号</button><button class="btn" id="btnRecover">恢复已关闭</button><button class="btn" id="btnAddStandby">加入备用池</button><button class="btn" id="btnRemoveStandby">备用转活跃</button><button class="btn danger" id="btnDelete">永久删除</button></div>
-<div class="note" style="color:#a45a18">“前沿额度检测”只检查当前工作区最高优先级窗口中的账号；“到点恢复检查”只复查已知额度低层、且重置时间已到的账号。两者都会自动把 priority 写回 CPA。</div>
+<div class="field s2"><label>状态筛选</label><select id="statusFilter"><option value="all">全部</option><option value="standby">备用 / 已停用(备用)</option><option value="active">活跃</option><option value="unknown">未知</option><option value="closed">已停用(普通)</option><option value="invalid_401">401相关 / 已停用(401)</option><option value="invalid_quota">优先级低层</option></select></div>
+<div class="s6 note">提示: 当前页面默认作为展示看板；双击表格行仍可勾选，手动批量操作已折叠在下方。切换上方 CPA 工作区后，参数和列表会跟着切换。</div></div></div>
+<div class="section section-anchor actions-section collapsed" id="actionsSection">
+<div class="title-row action-summary"><div><div class="title">手动批量操作</div><div class="panel-manager-sub">默认折叠，主面板保持纯展示；需要人工处理时再展开。</div></div><button class="btn soft" id="btnToggleActions">展开操作</button></div>
+<div class="note" id="actionLine">就绪</div>
+<div class="actions-fold" id="actionsFold">
+<div class="ops"><button class="btn" id="btnSelectAll">全选</button><button class="btn" id="btnSelectNone">取消全选</button><button class="btn" id="btnCheck401">检测401无效</button><button class="btn" id="btnCheckQuota">检测额度</button><button class="btn" id="btnCheckAll">检测（401+额度）</button><button class="btn" id="btnFrontierQuota">前沿额度检测</button><button class="btn" id="btnQuotaRecheckDue">到点恢复检查</button><button class="btn" id="btn401Rescue">401救援复查</button><button class="btn soft" id="btnDbSync">同步状态库</button><button class="btn" id="btnClose">关闭选中账号</button><button class="btn" id="btnRecover">恢复已关闭</button><button class="btn" id="btnAddStandby">加入备用池</button><button class="btn" id="btnRemoveStandby">备用转活跃</button><button class="btn danger" id="btnDelete">永久删除</button></div>
+<div class="note" style="color:#a45a18">这些是低频人工维护按钮，已折叠以避免干扰看板；“401救援复查”会按队列到期账号执行，满7天仍401的账号先备份再移出池子。</div>
 <div class="progress-wrap" id="progressWrap">
 <div class="progress-text" id="progressText">准备中...</div>
 <div class="progress-bar-outer"><div class="progress-bar-inner" id="progressBar" style="width:0%"></div></div>
 <div class="progress-text" id="progressDetail"></div>
 <div class="progress-stats" id="progressStats"></div>
 </div>
-<div class="note" id="actionLine">就绪</div></div>
-<div class="table-wrap section-anchor" id="accountsTableSection"><div class="scroll"><table><thead><tr><th style="width:42px">#</th><th style="width:320px">账号 / 邮箱</th><th style="width:120px">状态</th><th style="width:140px">优先级</th><th>额度详情</th><th style="width:290px">错误信息</th></tr></thead><tbody id="rowsBody"></tbody></table></div></div>
+</div></div>
+<div class="table-wrap section-anchor" id="accountsTableSection"><div class="scroll"><table><thead><tr><th class="select-col" style="width:42px">#</th><th style="width:320px">账号 / 邮箱</th><th style="width:120px">状态</th><th style="width:140px">优先级</th><th>额度详情</th><th style="width:290px">错误信息</th></tr></thead><tbody id="rowsBody"></tbody></table></div></div>
 <div class="statusbar"><div id="footLeft">显示 0 / 0 个账号</div><div>HsMirageAI小站:ai.hsnb.fun</div></div></div>
 <div class="modal-mask" id="helpMask"><div class="modal"><h3>使用说明</h3><pre>1. 单面板可直接填写 base_url 和 token；多面板请在“面板管理”里新增工作区。
 2. 双击表格行可勾选/取消；也可以用全选按钮。
 3. 本页的优先级、额度低层、恢复检查都以本地状态库为准，不再只看临时页面行状态。
 4. 每日大巡检固定在东八区 03:30 执行，负责 401 + 全量额度检测与后续处理。
-5. 前沿额度检测：每 30 分钟自动执行一次，只检查最高优先级窗口中的前 10 个账号；命中额度耗尽后不会停用，而是下调 priority。
+5. 前沿额度检测：每 30 分钟自动执行一次，只检查最高优先级窗口中的少量账号；Team 工作区默认前 3，其它工作区默认前 10。命中额度耗尽后会按当前额度策略处理（关闭 / 删除 / 仅标记降级）。
 6. 到点恢复检查：只复查已知额度低层、且 reset 时间已到的账号；恢复后自动回到正常优先级层。
-7. 账号动作支持关闭、恢复、加入/移出备用、永久删除。
-8. 自动调度不再做活跃池补位或自动池管理；额度部分改成“记录 + 下调 priority + 到点重检”。
-9. 所有耗时操作都会显示进度条、预计剩余时间和实时统计。
-10. 多面板模式下，上方标签切换的是“当前工作区”；手动操作默认只针对当前面板，自动调度仍按所有启用面板执行。
-11. 连接、并发和自动调度等详细设置默认折叠，按需展开“高级设置”即可。</pre><div style="text-align:right"><button class="btn" id="btnHelpClose">关闭</button></div></div></div>
+7. 401七天救援：自动停用/标记的401账号会进入救援队列，每天复查一次；恢复则自动启用，满7天仍401则先备份再移出池子。
+8. 账号动作支持关闭、恢复、加入/移出备用、永久删除。
+9. 自动调度不再做活跃池补位或自动池管理；额度部分改成“记录 + 按策略处理 + 到点重检”。
+10. 所有耗时操作都会显示进度条、预计剩余时间和实时统计。
+11. 多面板模式下，上方标签切换的是“当前工作区”；手动操作默认只针对当前面板，自动调度仍按所有启用面板执行。
+12. 连接、并发和自动调度等详细设置默认折叠，按需展开“高级设置”即可。</pre><div style="text-align:right"><button class="btn" id="btnHelpClose">关闭</button></div></div></div>
 <div class="modal-mask" id="panelEditorMask"><div class="modal panel-editor">
 <h3 id="panelEditorTitle">新增工作区</h3>
 <div class="row">
@@ -5608,7 +6807,7 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 <div class="field s3" style="display:none"><label>活跃目标数</label><input id="panelEditAutoTarget" type="number" min="0"></div>
 <div class="field s6" style="display:none"><label><input id="panelEditAutoAllowClosed" type="checkbox" style="width:auto;height:auto">不足时允许从已关闭账号补齐</label></div>
 <div class="field s6" style="display:none"><label><input id="panelEditAutoRecoverQuota" type="checkbox" style="width:auto;height:auto">额度重置后自动尝试恢复</label></div>
-<div class="field s6 note" style="color:#a45a18">当前工作区的自动调度固定为：东八区每日 03:30 大巡检、每 30 分钟前沿额度检测（前 10 个），并保留到点恢复检查。</div>
+<div class="field s6 note" style="color:#a45a18">当前工作区的自动调度固定为：东八区每日 03:30 大巡检、每 30 分钟前沿额度检测（Team 默认前 3，其它默认前 10），并保留到点恢复检查与401七天救援。</div>
 </div>
 <div class="err" id="panelEditorErr"></div>
 <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn soft" id="btnPanelEditorCancel" type="button">取消</button><button class="btn" id="btnPanelEditorSave" type="button">保存工作区</button></div>
@@ -5620,7 +6819,7 @@ const IDS=["base_url","token","target_type","provider","workers","quota_workers"
 const NUM=new Set(["workers","quota_workers","delete_workers","close_workers","enable_workers","timeout","retries","weekly_quota_threshold","primary_quota_threshold","auto_check_interval_minutes","auto_keep_active_count"]);
 const SEL=new Set();let ROWS=[];let SUM={total:0,active:0,unknown:0,closed:0,standby:0,invalid_401:0,invalid_quota:0,panels:0};let FULL_CONFIG={};let ACTIVE_PANEL_ID="";let AUTO_STATE={};
 let PANEL_SWITCH_REQ=0;
-let DELETE_STATS={tracking_started_at:0,global:{last_24h:0,last_7d:0,total:0,review_count:0,review_by_reason:{token_expired:0,invalid_session:0,credential_issue:0,deactivated:0,other_401:0,unknown:0},by_source:{manual_delete:0,auto_401_delete:0,auto_401_close:0,auto_401_mark:0,auto_quota_delete:0},last_event:null},panels:{},recent_events:[],recent_review_entries:[]};
+let DELETE_STATS={tracking_started_at:0,global:{last_24h:0,last_7d:0,total:0,review_count:0,rescue_due:0,rescue_retry_later:0,rescue_over_7d:0,rescue_attempts:0,next_rescue_at:0,rescue_by_status:{},review_by_reason:{token_expired:0,invalid_session:0,credential_issue:0,deactivated:0,other_401:0,unknown:0},by_source:{manual_delete:0,auto_401_delete:0,auto_401_close:0,auto_401_mark:0,auto_401_rescue_archive:0,auto_quota_delete:0},last_event:null},panels:{},recent_events:[],recent_review_entries:[]};
 let PRIORITY_STATS={updated_at:0,global:{d0:0,d1:0,d2:0,d3:0,d4:0,d5:0,d6:0,reset_at_missing:0,quota_exhausted:0,invalid_401:0,tracked:0},panels:{}};
 let DB_STATE={global:{db_path:"",total:0,present_remote:0,missing_remote:0,enabled:0,standby:0,invalid_401:0,quota_exhausted:0,usage_missing:0,panels:0},panels:{}};
 let QUOTA_STATS={updated_at:0,global:{invalid_quota:0,pending_recovery:0,reset_known:0,due_now:0,standby_quota:0,next_reset_at:0,next_recovery_at:0,auto_recover_enabled:false},panels:{}};
@@ -5628,14 +6827,16 @@ let AUTO_SCHEDULE={running:false,panels:{}};
 let DELETE_STATS_RENDER_KEY="";
 let STATUS_STRIP_RENDER_KEY="";
 let PRIORITY_STATS_RENDER_KEY="";
-let QUOTA_STATS_RENDER_KEY="";
+let INSIGHTS_RENDER_KEY="";
 let LAST_PROGRESS_OP="";
 let SETTINGS_COLLAPSED=true;
+let ACTIONS_COLLAPSED=true;
+let DETAILS_COLLAPSED=true;
 let PANEL_EDITOR_ID="";
 const AUTH={enabled:false,authenticated:false,otp_required:false,otp_digits:6};
 const esc=t=>String(t??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 const WALLPAPER_SCENES=[{id:"alpine",label:"雪山湖泊",hint:"冷冽通透",credit:"Eva Lake · Unsplash"},{id:"louise",label:"澄蓝高湖",hint:"晴空层次更明快",credit:"Lake Louise · Unsplash"},{id:"glacier",label:"冰川晨雾",hint:"柔和又有空间感",credit:"Glacier Morning · Unsplash"}];
-const SECTION_NAV_ITEMS=[{id:"panelManagementSection",label:"面板管理"},{id:"settingsShell",label:"高级设置"},{id:"taskStackSection",label:"自动任务"},{id:"deleteStatsSection",label:"401统计"},{id:"priorityStatsSection",label:"优先级"},{id:"quotaStatsSection",label:"额度"},{id:"filtersSection",label:"筛选"},{id:"actionsSection",label:"批量操作"},{id:"accountsTableSection",label:"账号列表"}];
+const SECTION_NAV_ITEMS=[{id:"panelManagementSection",label:"面板管理"},{id:"settingsShell",label:"高级设置"},{id:"insightsSection",label:"数据大盘"},{id:"deleteStatsSection",label:"401统计"},{id:"priorityStatsSection",label:"账号分层"},{id:"filtersSection",label:"筛选"},{id:"actionsSection",label:"手动操作"},{id:"accountsTableSection",label:"账号列表"}];
 let ACTIVE_SECTION_NAV="";
 function sceneExists(sceneId){return WALLPAPER_SCENES.some(scene=>scene.id===sceneId)}
 function currentSceneId(){return sceneExists(document.body.dataset.scene)?document.body.dataset.scene:WALLPAPER_SCENES[0].id}
@@ -5643,12 +6844,13 @@ function renderScenePicker(){const box=document.getElementById("scenePicker");if
 function applyScene(sceneId,persist=true){const next=sceneExists(sceneId)?sceneId:WALLPAPER_SCENES[0].id;document.body.dataset.scene=next;renderScenePicker();if(!persist)return;try{window.localStorage.setItem("cliproxy-wallpaper-scene",next)}catch(_){}} 
 function initScenePicker(){const box=document.getElementById("scenePicker");if(!box)return;box.addEventListener("click",e=>{const btn=e.target.closest("[data-scene]");if(!btn)return;applyScene(btn.dataset.scene||"")});let saved="";try{saved=window.localStorage.getItem("cliproxy-wallpaper-scene")||""}catch(_){saved=""}applyScene(saved||WALLPAPER_SCENES[0].id,false)}
 function setSectionNavActive(id){ACTIVE_SECTION_NAV=id||"";document.querySelectorAll(".section-nav-btn[data-target]").forEach(btn=>btn.classList.toggle("active",btn.dataset.target===ACTIVE_SECTION_NAV))}
-function renderSectionNav(){const wrap=document.getElementById("sectionNav");if(!wrap)return;wrap.innerHTML=SECTION_NAV_ITEMS.map(item=>`<button class="section-nav-btn${item.id===ACTIVE_SECTION_NAV?" active":""}" type="button" data-target="${item.id}">${esc(item.label)}</button>`).join("")}
-function visibleSectionNavItems(){return SECTION_NAV_ITEMS.filter(item=>{const el=document.getElementById(item.id);if(!el)return false;if(item.id==="settingsShell"&&SETTINGS_COLLAPSED)return false;return el.offsetParent!==null})}
-function ensureSectionOpen(id){if(id==="settingsShell"&&SETTINGS_COLLAPSED){SETTINGS_COLLAPSED=false;renderSettingsVisibility()}}
+function isDetailSection(id){return id==="deleteStatsSection"||id==="priorityStatsSection"||id==="filtersSection"||id==="accountsTableSection"}
+function renderSectionNav(){const wrap=document.getElementById("sectionNav");if(!wrap)return;const items=SECTION_NAV_ITEMS.filter(item=>!(item.id==="actionsSection"&&ACTIONS_COLLAPSED)&&!(DETAILS_COLLAPSED&&isDetailSection(item.id)));wrap.innerHTML=items.map(item=>`<button class="section-nav-btn${item.id===ACTIVE_SECTION_NAV?" active":""}" type="button" data-target="${item.id}">${esc(item.label)}</button>`).join("")}
+function visibleSectionNavItems(){return SECTION_NAV_ITEMS.filter(item=>{const el=document.getElementById(item.id);if(!el)return false;if(item.id==="settingsShell"&&SETTINGS_COLLAPSED)return false;if(item.id==="actionsSection"&&ACTIONS_COLLAPSED)return false;if(DETAILS_COLLAPSED&&isDetailSection(item.id))return false;return el.offsetParent!==null})}
+function ensureSectionOpen(id){if(id==="settingsShell"&&SETTINGS_COLLAPSED){SETTINGS_COLLAPSED=false;renderSettingsVisibility()}if(isDetailSection(id)&&DETAILS_COLLAPSED){DETAILS_COLLAPSED=false;renderDetailsVisibility()}}
 function scrollToSection(id){ensureSectionOpen(id);const el=document.getElementById(id);if(!el)return;const top=Math.max(0,window.scrollY+el.getBoundingClientRect().top-132);window.scrollTo({top,behavior:"smooth"});setSectionNavActive(id)}
 function syncSectionNavActive(){const items=visibleSectionNavItems();if(!items.length)return;let active=items[0].id;for(const item of items){const el=document.getElementById(item.id);if(!el)continue;if(el.getBoundingClientRect().top<=160)active=item.id}setSectionNavActive(active)}
-function renderContextRibbon(){const box=document.getElementById("contextRibbon");if(!box)return;const panel=currentPanel();const filtered=frows();const panelRows=currentPanelRows();const dbBucket=activeDbBucket();const quotaBucket=activeQuotaBucket();const nextTask=allScheduledTasks()[0]||null;const totalInScope=panel?panelRows.length:(SUM.total||ROWS.length);const cards=[{label:"当前视角",value:panel?(panel.name||panel.id):"全部面板",sub:panel?"手动操作只作用当前工作区":"当前是全局汇总视角"},{label:"当前筛选",value:`${filtered.length} / ${totalInScope}`,sub:SEL.size?`已勾选 ${SEL.size} 个账号，可直接批量操作`:"双击表格行可勾选账号"},{label:"异常概况",value:`401 ${Number(dbBucket.invalid_401||0)}`,sub:`额度低层 ${Number(quotaBucket.invalid_quota||0)} · 备用 ${Number(dbBucket.standby||0)}`},{label:"下一条任务",value:nextTask?nextRunKindLabel(nextTask.kind):"暂无",sub:nextTask?`${nextTask.panel_name} · ${formatTs(nextTask.at)}`:((AUTO_STATE&&AUTO_STATE.status)||"自动调度未启动")}];box.innerHTML=cards.map(card=>`<div class="context-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("")}
+function renderContextRibbon(){const box=document.getElementById("contextRibbon");if(!box)return;const panel=currentPanel();const filtered=frows();const panelRows=currentPanelRows();const dbBucket=activeDbBucket();const quotaBucket=activeQuotaBucket();const nextTask=allScheduledTasks()[0]||null;const totalInScope=panel?panelRows.length:(SUM.total||ROWS.length);const cards=[{label:"当前视角",value:panel?(panel.name||panel.id):"全部面板",sub:panel?"手动操作只作用当前工作区":"当前是全局汇总视角"},{label:"当前筛选",value:`${filtered.length} / ${totalInScope}`,sub:ACTIONS_COLLAPSED?"展示模式下不启用勾选":(SEL.size?`已勾选 ${SEL.size} 个账号`:"双击表格行可勾选账号")},{label:"异常概况",value:`401 ${Number(dbBucket.invalid_401||0)}`,sub:`额度低层 ${Number(quotaBucket.invalid_quota||0)} · 备用 ${Number(dbBucket.standby||0)}`},{label:"下一条任务",value:nextTask?nextRunKindLabel(nextTask.kind):"暂无",sub:nextTask?`${nextTask.panel_name} · ${formatTs(nextTask.at)}`:((AUTO_STATE&&AUTO_STATE.status)||"自动调度未启动")}];box.innerHTML=cards.map(card=>`<div class="context-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("")}
 function showLogin(msg=""){const m=document.getElementById("loginMask");if(m)m.style.display="flex";document.getElementById("loginErr").textContent=msg||""}
 function hideLogin(){const m=document.getElementById("loginMask");if(m)m.style.display="none";document.getElementById("loginErr").textContent=""}
 function setLoginHint(text){const n=document.getElementById("loginHint");if(!n)return;if(text){n.style.display="block";n.textContent=text}else{n.style.display="none";n.textContent=""}}
@@ -5668,19 +6870,19 @@ function readFieldValues(){const out={};for(const id of IDS){const e=document.ge
 function writePanelsTextarea(cfg=FULL_CONFIG){const panelsEl=document.getElementById("panels_json");if(panelsEl)panelsEl.value=configuredPanels(cfg).length?JSON.stringify(configuredPanels(cfg),null,2):""}
 function shortUrl(v){try{const u=new URL(String(v||""));return `${u.protocol}//${u.host}`}catch(_){return String(v||"").replace(/^https?:\/\//,"")||"-"}}
 function formatRemaining(ts){const delta=Math.max(0,Number(ts||0)-Math.floor(Date.now()/1000));if(!delta)return"即将执行";if(delta<60)return`${delta} 秒后`;if(delta<3600)return`${Math.floor(delta/60)} 分 ${delta%60} 秒后`;return`${Math.floor(delta/3600)} 小时 ${Math.floor((delta%3600)/60)} 分后`}
-function triggerLabel(kind){return({auto_check_401:"401检测",quota_reset_recovery:"到点恢复检查",frontier_quota:"前沿额度检测",daily_big_patrol:"大巡检",big_patrol:"大巡检",frontier_quota_check:"前沿额度检测",manual_patrol:"手动巡检",quota_recovery:"到点恢复检查"}[String(kind||"")]||"自动任务")}
+function triggerLabel(kind){return({auto_check_401:"401检测",quota_reset_recovery:"到点恢复检查",frontier_quota:"前沿额度检测",daily_big_patrol:"大巡检",big_patrol:"大巡检",frontier_quota_check:"前沿额度检测",manual_patrol:"手动巡检",quota_recovery:"到点恢复检查",rescue_401:"401救援","401_rescue":"401救援"}[String(kind||"")]||"自动任务")}
 function renderSettingsVisibility(){const shell=document.getElementById("settingsShell");const btn=document.getElementById("btnToggleSettings");if(shell)shell.classList.toggle("collapsed",!!SETTINGS_COLLAPSED);if(btn)btn.textContent=SETTINGS_COLLAPSED?"展开高级设置":"收起高级设置";renderSectionNav();syncSectionNavActive()}
 function panelIndexById(id,cfg=FULL_CONFIG){return configuredPanels(cfg).findIndex(p=>p.id===id)}
 function rootPanelDraft(cfg=FULL_CONFIG){return{name:"默认面板",base_url:cfg.base_url||"",token:cfg.token||cfg.cpa_password||"",enabled:true}}
 function upsertPanels(nextPanels,activeId=""){const cfg=normalizeConfig(FULL_CONFIG);cfg.panels=normalizePanels(nextPanels);FULL_CONFIG=normalizeConfig(cfg);if(activeId)ACTIVE_PANEL_ID=String(activeId);const panels=configuredPanels(FULL_CONFIG);if(!panels.length){ACTIVE_PANEL_ID=""}else if(!panels.some(p=>p.id===ACTIVE_PANEL_ID)){ACTIVE_PANEL_ID=panels[0].id}writePanelsTextarea(FULL_CONFIG);return FULL_CONFIG}
 function scheduleForPanel(panelId){const panels=(AUTO_SCHEDULE&&AUTO_SCHEDULE.panels)||{};return panels[String(panelId||"")]||{next_run_at:0,next_run_kind:"",next_big_patrol_at:0,next_401_run_at:0,next_frontier_run_at:0,next_recovery_at:0,last_run_at:0,last_401_run_at:0,last_frontier_run_at:0,enabled:false,task_stack:[]}}
-function nextRunKindLabel(kind){return({auto_check_401:"401检测",daily_big_patrol:"大巡检",frontier_quota:"前沿额度检测",quota_recovery:"到点恢复检查",big_patrol:"大巡检",frontier_quota_check:"前沿额度检测"}[String(kind||"")]||"自动任务")}
-function scheduleTaskStack(schedule){const items=Array.isArray(schedule&&schedule.task_stack)?schedule.task_stack.filter(item=>Number(item&&item.at||0)>0):[];if(items.length)return items.slice().sort((a,b)=>Number(a.at||0)-Number(b.at||0));const fallback=[];if(Number(schedule&&schedule.next_401_run_at||0)>0)fallback.push({kind:"auto_check_401",at:Number(schedule.next_401_run_at||0)});if(Number(schedule&&schedule.next_recovery_at||0)>0)fallback.push({kind:"quota_recovery",at:Number(schedule.next_recovery_at||0)});if(Number(schedule&&schedule.next_frontier_run_at||0)>0)fallback.push({kind:"frontier_quota",at:Number(schedule.next_frontier_run_at||0)});if(Number(schedule&&schedule.next_big_patrol_at||0)>0)fallback.push({kind:"big_patrol",at:Number(schedule.next_big_patrol_at||0)});return fallback.sort((a,b)=>Number(a.at||0)-Number(b.at||0))}
+function nextRunKindLabel(kind){return({auto_check_401:"401检测",daily_big_patrol:"大巡检",frontier_quota:"前沿额度检测",quota_recovery:"到点恢复检查",big_patrol:"大巡检",frontier_quota_check:"前沿额度检测",rescue_401:"401救援","401_rescue":"401救援"}[String(kind||"")]||"自动任务")}
+function scheduleTaskStack(schedule){const items=Array.isArray(schedule&&schedule.task_stack)?schedule.task_stack.filter(item=>Number(item&&item.at||0)>0):[];if(items.length)return items.slice().sort((a,b)=>Number(a.at||0)-Number(b.at||0));const fallback=[];if(Number(schedule&&schedule.next_401_run_at||0)>0)fallback.push({kind:"auto_check_401",at:Number(schedule.next_401_run_at||0)});if(Number(schedule&&schedule.next_recovery_at||0)>0)fallback.push({kind:"quota_recovery",at:Number(schedule.next_recovery_at||0)});if(Number(schedule&&schedule.next_401_rescue_at||0)>0)fallback.push({kind:"401_rescue",at:Number(schedule.next_401_rescue_at||0)});if(Number(schedule&&schedule.next_frontier_run_at||0)>0)fallback.push({kind:"frontier_quota",at:Number(schedule.next_frontier_run_at||0)});if(Number(schedule&&schedule.next_big_patrol_at||0)>0)fallback.push({kind:"big_patrol",at:Number(schedule.next_big_patrol_at||0)});return fallback.sort((a,b)=>Number(a.at||0)-Number(b.at||0))}
 function allScheduledTasks(){const panels=configuredPanels();const out=[];for(const panel of panels){const schedule=scheduleForPanel(panel.id);for(const item of scheduleTaskStack(schedule)){out.push({panel_id:panel.id,panel_name:panel.name||panel.id,kind:String(item.kind||""),at:Number(item.at||0)})}}return out.filter(item=>item.at>0).sort((a,b)=>a.at-b.at)}
-function panelAutoSummary(panel,cfg=FULL_CONFIG){const view=panelView(panel,cfg);const auto401=view.auto_401_action==="close"?"401停用核查":(view.auto_401_action==="mark"?"401仅标记":"401删除");const recoverText=view.auto_recover_quota_reset?"到点恢复":"仅手动恢复";const check401Every=Math.max(1,Number(view.auto_check_interval_minutes||120)||120);return`每日 03:30 大巡检 · 401每 ${check401Every} 分钟 · 前沿额度每 30 分钟(前10) · ${auto401} · ${recoverText}`}
+function panelAutoSummary(panel,cfg=FULL_CONFIG){const view=panelView(panel,cfg);const auto401=view.auto_401_action==="close"?"401停用核查":(view.auto_401_action==="mark"?"401仅标记":"401删除");const recoverText=view.auto_recover_quota_reset?"到点恢复":"仅手动恢复";const check401Every=Math.max(1,Number(view.auto_check_interval_minutes||240)||240);const panelName=String((panel&&panel.name)||"");const panelText=`${String((panel&&panel.id)||"").toLowerCase()} ${panelName.toLowerCase()}`;const frontierLimit=(panelText.includes("team")||panelName.includes("团队"))?3:10;return`每日 03:30 大巡检 · 401每 ${check401Every} 分钟 · 前沿额度每 30 分钟(前${frontierLimit}) · 401七天救援 · ${auto401} · ${recoverText}`}
 function buildAutoSettingsMessage(panelId){const cfg=FULL_CONFIG;const panels=configuredPanels(cfg);const panel=panels.find(p=>p.id===panelId)||currentPanel(cfg);if(panel){const schedule=scheduleForPanel(panel.id);const summary=panelAutoSummary(panel,cfg);const nextText=Number(schedule.next_run_at||0)>0?`${nextRunKindLabel(schedule.next_run_kind)}将于 ${formatTs(schedule.next_run_at)} 执行`:"自动调度下次启动后按固定节拍执行";if(AUTO_SCHEDULE&&AUTO_SCHEDULE.running)return`已保存「${panel.name}」自动调度设置：${summary}。${nextText}。`;return`已保存「${panel.name}」自动调度设置：${summary}。`}const rootSummary=panelAutoSummary(null,cfg);const rootSchedule=Object.values((AUTO_SCHEDULE&&AUTO_SCHEDULE.panels)||{}).find(item=>Number((item&&item.next_run_at)||0)>0)||Object.values((AUTO_SCHEDULE&&AUTO_SCHEDULE.panels)||{})[0]||{next_run_at:0};const nextText=Number(rootSchedule.next_run_at||0)>0?`${nextRunKindLabel(rootSchedule.next_run_kind)}将于 ${formatTs(rootSchedule.next_run_at)} 执行`:"自动调度下次启动后按固定节拍执行";if(AUTO_SCHEDULE&&AUTO_SCHEDULE.running)return`已保存当前工作区自动调度设置：${rootSummary}。${nextText}。`;return`已保存当前工作区自动调度设置：${rootSummary}。`}
 function renderPanelTabs(){const wrap=document.getElementById("panelTabs");const bar=document.getElementById("panelBar");const panels=configuredPanels();if(!panels.length){wrap.innerHTML='<span class="note">当前为单面板模式</span>';bar.style.display="block";document.getElementById("panelScopeLine").textContent="当前为单面板工作区。点击下方“新增面板”后即可切换为多面板管理。";return}const current=currentPanel();wrap.innerHTML=panels.map(p=>`<button class="paneltab${current&&p.id===current.id?" active":""}" data-panel-id="${esc(p.id)}">${esc(p.name||p.id)}</button>`).join("");document.getElementById("panelScopeLine").textContent=`当前工作区: ${(current&&current.name)||"-"}。手动操作只作用这个面板；自动调度仍会按所有启用面板执行。`}
-function renderPanelManager(){const list=document.getElementById("panelManagerList");const summary=document.getElementById("panelManagerSummary");const hint=document.getElementById("panelManagerHint");if(!list)return;const panels=configuredPanels();const current=currentPanel();if(!panels.length){const root=rootPanelDraft(FULL_CONFIG);list.innerHTML=`<div class="panel-manager-empty">当前还是单面板模式。你可以继续直接使用当前连接，也可以点击右上角“新增面板”，把它切换成更直观的多面板工作区管理。<br>当前连接: <b>${esc(shortUrl(root.base_url))}</b></div>`;if(summary)summary.textContent="当前为单面板模式，暂未创建独立工作区卡片。";if(hint)hint.textContent="创建第一个面板后，这里会显示卡片式工作区管理；高级设置仍然只编辑当前工作区。";return}list.innerHTML=panels.map(p=>{const currentMark=current&&p.id===current.id;const enabled=p.enabled!==false;const schedule=scheduleForPanel(p.id);const stack=scheduleTaskStack(schedule);const scheduleHtml=stack.length?stack.slice(0,3).map((item,idx)=>`<div class="panel-schedule-item"><div class="panel-schedule-order">#${idx+1}</div><div><div class="panel-schedule-kind">${esc(nextRunKindLabel(item.kind))}</div><div class="panel-schedule-time">${esc(formatTs(item.at))} · ${esc(formatRemaining(item.at))}</div></div></div>`).join(""):`<div class="panel-schedule-item"><div class="panel-schedule-order">#-</div><div><div class="panel-schedule-kind">暂无排队任务</div><div class="panel-schedule-time">${enabled?"等待调度器计算":"当前面板已停用"}</div></div></div>`;const meta=[];meta.push(panelAutoSummary(p));meta.push(enabled?"自动调度可用":"已停用，不参与自动调度");return`<div class="panel-card${currentMark?" active":""}${enabled?"":" disabled"}" data-panel-id="${esc(p.id)}"><div class="panel-card-top"><div><div class="panel-card-title">${esc(p.name||p.id)}</div><div class="panel-badges"><span class="panel-badge${currentMark?" active":""}">${currentMark?"当前工作区":"可切换工作区"}</span><span class="panel-badge ${enabled?"ok":"off"}">${enabled?"已启用":"已停用"}</span></div></div><label class="panel-toggle"><input type="checkbox" data-panel-toggle="enabled" data-panel-id="${esc(p.id)}" ${enabled?"checked":""}>启用</label></div><div class="panel-card-url">${esc(shortUrl(p.base_url))}</div><div class="panel-card-schedule">${scheduleHtml}</div><div class="panel-card-meta">${esc(meta.join(" · "))}</div><div class="panel-card-actions"><button class="btn soft" data-panel-action="switch" data-panel-id="${esc(p.id)}">进入工作区</button><button class="btn soft" data-panel-action="edit" data-panel-id="${esc(p.id)}">编辑设置</button><button class="btn soft" data-panel-action="duplicate" data-panel-id="${esc(p.id)}">复制</button><button class="btn danger" data-panel-action="delete" data-panel-id="${esc(p.id)}">删除</button></div></div>`}).join("");const enabledCount=panels.filter(p=>p.enabled!==false).length;if(summary)summary.textContent=`共 ${panels.length} 个工作区，已启用 ${enabledCount} 个${current?`，当前为 ${current.name}`:""}`;if(hint)hint.textContent="每张卡片都会展示最近 3 条排队中的自动任务；直接点“编辑设置”即可修改 401 策略或恢复策略。"}
+function renderPanelManager(){const list=document.getElementById("panelManagerList");const summary=document.getElementById("panelManagerSummary");const hint=document.getElementById("panelManagerHint");if(!list)return;const panels=configuredPanels();const current=currentPanel();if(!panels.length){const root=rootPanelDraft(FULL_CONFIG);list.innerHTML=`<div class="panel-manager-empty">当前还是单面板模式。你可以继续直接使用当前连接，也可以点击右上角“新增面板”，把它切换成更直观的多面板工作区管理。<br>当前连接: <b>${esc(shortUrl(root.base_url))}</b></div>`;if(summary)summary.textContent="当前为单面板模式，暂未创建独立工作区卡片。";if(hint)hint.textContent="创建第一个面板后，这里会显示卡片式工作区管理；高级设置仍然只编辑当前工作区。";return}list.innerHTML=panels.map(p=>{const currentMark=current&&p.id===current.id;const enabled=p.enabled!==false;const meta=[];meta.push(panelAutoSummary(p));meta.push(enabled?"自动调度可用":"已停用，不参与自动调度");return`<div class="panel-card${currentMark?" active":""}${enabled?"":" disabled"}" data-panel-id="${esc(p.id)}"><div class="panel-card-top"><div><div class="panel-card-title">${esc(p.name||p.id)}</div><div class="panel-badges"><span class="panel-badge${currentMark?" active":""}">${currentMark?"当前工作区":"可切换工作区"}</span><span class="panel-badge ${enabled?"ok":"off"}">${enabled?"已启用":"已停用"}</span></div></div><label class="panel-toggle"><input type="checkbox" data-panel-toggle="enabled" data-panel-id="${esc(p.id)}" ${enabled?"checked":""}>启用</label></div><div class="panel-card-url">${esc(shortUrl(p.base_url))}</div><div class="panel-card-meta">${esc(meta.join(" · "))}</div><div class="panel-card-actions"><button class="btn soft" data-panel-action="switch" data-panel-id="${esc(p.id)}">进入工作区</button><button class="btn soft" data-panel-action="edit" data-panel-id="${esc(p.id)}">编辑设置</button><button class="btn soft" data-panel-action="duplicate" data-panel-id="${esc(p.id)}">复制</button><button class="btn danger" data-panel-action="delete" data-panel-id="${esc(p.id)}">删除</button></div></div>`}).join("");const enabledCount=panels.filter(p=>p.enabled!==false).length;if(summary)summary.textContent=`共 ${panels.length} 个工作区，已启用 ${enabledCount} 个${current?`，当前为 ${current.name}`:""}`;if(hint)hint.textContent="工作区卡片只保留连接、启用状态和维护入口；详细任务顺序不再在主页展开，避免重复展示。"}
 function openPanelEditor(id=""){const cfg=applyCurrentWorkspaceToConfig();const panels=configuredPanels(cfg);const editing=panels.find(p=>p.id===id)||null;const seed=!panels.length?rootPanelDraft(cfg):null;const draftPanel=editing||seed||null;const draft=editing?{name:editing.name||"",base_url:editing.base_url||"",token:editing.token||editing.cpa_password||"",enabled:editing.enabled!==false}:{name:(seed&&seed.name)||`面板${panels.length+1}`,base_url:(seed&&seed.base_url)||"",token:(seed&&seed.token)||"",enabled:seed?seed.enabled!==false:true};const view=panelView(draftPanel,cfg);PANEL_EDITOR_ID=editing?editing.id:"";document.getElementById("panelEditorTitle").textContent=editing?"编辑工作区":"新增工作区";document.getElementById("panelEditName").value=draft.name||"";document.getElementById("panelEditBaseUrl").value=draft.base_url||"";document.getElementById("panelEditToken").value=draft.token||"";document.getElementById("panelEditEnabled").value=draft.enabled===false?"false":"true";document.getElementById("panelEditAutoInterval").value=Number(view.auto_check_interval_minutes||1440);document.getElementById("panelEditAuto401").value=view.auto_401_action||"close";document.getElementById("panelEditAutoQuota").value=view.auto_quota_action||"close";document.getElementById("panelEditAutoTarget").value=Number(view.auto_keep_active_count||0);document.getElementById("panelEditAutoAllowClosed").checked=!!view.auto_allow_closed_scan;document.getElementById("panelEditAutoRecoverQuota").checked=!!view.auto_recover_quota_reset;document.getElementById("panelEditorErr").textContent="";document.getElementById("panelEditorMask").style.display="flex"}
 function closePanelEditor(){PANEL_EDITOR_ID="";document.getElementById("panelEditorMask").style.display="none";document.getElementById("panelEditorErr").textContent=""}
 async function persistConfig(message="配置已保存"){try{document.getElementById("actionLine").textContent="保存中...";const d=await j("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"state",config:rcfg(),active_panel_id:ACTIVE_PANEL_ID||""})});if(d.state)sync(d.state);const finalMessage=typeof message==="function"?message(d.state||null):message;document.getElementById("actionLine").textContent=finalMessage||"配置已保存";return d}catch(e){if(e.code===401){showLogin(e.message);return null}document.getElementById("actionLine").textContent=`失败: ${e.message}`;return null}}
@@ -5693,7 +6895,7 @@ function wcfg(c){FULL_CONFIG=normalizeConfig(c);currentPanel(FULL_CONFIG);writeP
 function setPanelTabsBusy(busy){document.querySelectorAll("#panelTabs .paneltab").forEach(btn=>{btn.disabled=!!busy})}
 function currentPanelRows(){const panel=currentPanel();return panel?ROWS.filter(r=>r.panel_id===panel.id):ROWS}
 async function refreshActivePanelData(panelId){const reqId=++PANEL_SWITCH_REQ;const targetId=String(panelId||ACTIVE_PANEL_ID||"");try{const d=await j("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"refresh",config:rcfg(),active_panel_id:targetId})});if(reqId!==PANEL_SWITCH_REQ)return;if(d.state)sync(d.state);const panel=currentPanel();document.getElementById("actionLine").textContent=panel?`已切换到 ${panel.name}，${d.message||"刷新完成"}`:(d.message||"刷新完成")}catch(e){if(reqId!==PANEL_SWITCH_REQ)return;if(e.code===401){showLogin(e.message);return}document.getElementById("actionLine").textContent=`失败: ${e.message}`}finally{if(reqId===PANEL_SWITCH_REQ)setPanelTabsBusy(false)}}
-async function setActivePanel(id){try{const cfg=applyCurrentWorkspaceToConfig();if(id)ACTIVE_PANEL_ID=String(id);const panel=currentPanel(cfg);SEL.clear();renderWorkspaceFields();head();draw();if(!panel)return;setPanelTabsBusy(true);document.getElementById("actionLine").textContent=`已切换到 ${panel.name}，正在刷新列表...`;await refreshActivePanelData(panel.id)}catch(e){setPanelTabsBusy(false);document.getElementById("actionLine").textContent=`失败: ${e.message}`}}
+async function setActivePanel(id){try{const cfg=applyCurrentWorkspaceToConfig();if(id)ACTIVE_PANEL_ID=String(id);const panel=currentPanel(cfg);SEL.clear();renderWorkspaceFields();head();draw();if(!panel)return;const cached=currentPanelRows().length>0;if(cached){document.getElementById("actionLine").textContent=`已切换到 ${panel.name}（使用本地缓存；需要实时数据可点“刷新账号列表”）`;return}setPanelTabsBusy(true);document.getElementById("actionLine").textContent=`已切换到 ${panel.name}，首次加载该工作区，正在刷新列表...`;await refreshActivePanelData(panel.id)}catch(e){setPanelTabsBusy(false);document.getElementById("actionLine").textContent=`失败: ${e.message}`}}
 function isQuotaDisabledRow(r){if(!r)return false;if(!r.disabled)return false;if(String(r.status||"")==="已停用(额度)")return true;const reasonLabel=String(r.disabled_reason_label||"");const reasonSource=String(r.disabled_reason_source||"");return reasonSource==="auto_quota_close"||reasonLabel.includes("额度")}
 function isQuotaTrackedRow(r){if(!r)return false;return !!r.quota_exhausted_tracked||String(r.priority_group||"")==="quota_exhausted"||String(r.status_key||"")==="invalid_quota"||isQuotaDisabledRow(r)}
 function healthyActiveRows(rows){return(rows||[]).filter(r=>String(r.status_key||"")==="active"&&!isQuotaTrackedRow(r)&&!r.invalid_401)}
@@ -5701,129 +6903,70 @@ function rowMatchesStatusFilter(r,st){const key=String(st||"all");if(key==="all"
 function frows(){const kw=(document.getElementById("keyword").value||"").trim().toLowerCase();const st=document.getElementById("statusFilter").value||"all";const panel=currentPanel();return ROWS.filter(r=>{if(panel&&r.panel_id!==panel.id)return false;if(!rowMatchesStatusFilter(r,st))return false;if(!kw)return true;return[r.panel_name,r.name,r.account,r.status,r.priority_label,r.priority_group,r.usage,r.error,r.disabled_reason_label].join(" ").toLowerCase().includes(kw)})}
 function statusBadge(r){const key=String(r&&r.status_key||"unknown");const label=String(r&&r.status||"未知");const quotaTracked=isQuotaTrackedRow(r)&&key!=="invalid_401";const chipKey=quotaTracked?"invalid_quota":key;const chipLabel=quotaTracked&&key==="active"?`${label} · 低层`:label;return`<span class="status-chip status-${esc(chipKey)}">${esc(chipLabel)}</span>`}
 function priorityDetail(r){const meta=[];if(r&&r.priority_group&&/^d[0-6]$/i.test(String(r.priority_group||"")))meta.push("同桶内按 reset 时间排序，越近越靠前");if(r&&r.db_reset_at)meta.push(`重置 ${formatTs(r.db_reset_at)}`);if(r&&r.priority_desired!==null&&r.priority_desired!==undefined&&r.priority_desired!=="")meta.push(`目标 ${r.priority_desired}`);if(r&&r.priority_current!==null&&r.priority_current!==undefined&&r.priority_current!=="")meta.push(`当前 ${r.priority_current}`);return meta.join(" · ")||(r&&r.priority_group?"已纳入分层":"未同步")}
-function errorTextForRow(r){if(r&&r.error)return String(r.error);if(isQuotaTrackedRow(r)&&r&&r.db_reset_at)return`额度低层 · 待 ${formatTs(r.db_reset_at)} 后恢复检查`;if(isQuotaTrackedRow(r))return"额度低层 · 等待后续恢复检查";return""}
-function renderHero(auto=AUTO_STATE){const grid=document.getElementById("heroGrid");if(!grid)return;const panel=currentPanel();const rows=currentPanelRows();const filtered=frows();const dbBucket=activeDbBucket();const quotaBucket=activeQuotaBucket();const priorityBucket=activePriorityBucket();const healthy=healthyActiveRows(rows).length;const scope=panel?panel.name:"全部面板";const standby=rows.filter(r=>r.status_key==="standby").length;const totalInScope=panel?rows.length:(SUM.total||ROWS.length);const cards=[{label:"当前工作区",value:scope,sub:`${panel?"手动操作只作用这个面板":"当前为全局视角"}`},{label:"健康可用账号",value:String(healthy),sub:`在线 ${Number(dbBucket.present_remote||rows.length)} · 备用 ${Number(dbBucket.standby||standby)}`},{label:"当前筛选",value:`${filtered.length} / ${totalInScope}`,sub:SEL.size?`已勾选 ${SEL.size} 个账号，可直接批量操作`:"当前筛选结果，可直接进入下方批量操作"},{label:"异常概况",value:`401 ${Number(dbBucket.invalid_401||priorityBucket.invalid_401||0)}`,sub:`额度低层 ${Number(quotaBucket.invalid_quota||0)} · 待恢复 ${Number(quotaBucket.due_now||0)}`}];grid.innerHTML=cards.map(card=>`<div class="hero-card"><div class="hero-label">${esc(card.label)}</div><div class="hero-value">${esc(card.value)}</div><div class="hero-sub">${esc(card.sub)}</div></div>`).join("")}
+function chartColor(key){return({active:"#3fc58b",standby:"#8d7cf6",closed:"#9badba",invalid_401:"#ff6b8f",invalid_quota:"#f2a84b",unknown:"#5aa7e8",ok:"#3fc58b",disabled:"#9badba",error:"#ff6b8f"}[String(key||"")]||"#7aa6c2")}
+function donutGradient(parts){const total=parts.reduce((sum,item)=>sum+Math.max(0,Number(item.value||0)),0);if(total<=0)return"rgba(120,150,170,.22) 0deg 360deg";let cur=0;return parts.map(item=>{const value=Math.max(0,Number(item.value||0));const start=cur;cur+=value/total*360;return`${item.color} ${start.toFixed(2)}deg ${Math.max(cur,start+.8).toFixed(2)}deg`}).join(",")}
+function renderLegend(parts){return`<div class="chart-legend">${parts.map(item=>`<div class="legend-item"><span class="legend-dot" style="background:${esc(item.color)}"></span><span class="legend-label">${esc(item.label)}</span><span class="legend-value">${esc(String(item.value))}</span></div>`).join("")}</div>`}
+function renderBarList(items){const max=Math.max(1,...items.map(item=>Number(item.value||0)));return`<div class="bar-list">${items.map(item=>`<div class="bar-row"><div class="bar-label">${esc(item.label)}</div><div class="bar-track"><div class="bar-fill" style="width:${Math.max(2,Math.round(Number(item.value||0)*100/max))}%;background:${esc(item.color||"linear-gradient(90deg,#55a9e8,#2e6f9f)")}"></div></div><div class="bar-value">${esc(String(item.value))}</div></div>`).join("")}</div>`}
+function renderMiniBars(items){const max=Math.max(1,...items.map(item=>Number(item.value||0)));return`<div class="mini-bars">${items.map(item=>`<div class="mini-bar"><div class="mini-bar-value">${esc(String(item.value))}</div><div class="mini-bar-stick" style="height:${Math.max(8,Math.round(Number(item.value||0)*96/max))}px;background:${esc(item.color||"linear-gradient(180deg,#ff8ab5,#4f8fbe)")}"></div><div class="mini-bar-label">${esc(item.label)}</div></div>`).join("")}</div>`}
+function renderKpiPills(items){return`<div class="ops-kpi-grid">${items.map(item=>`<div class="ops-kpi"><div class="k">${esc(item.label)}</div><div class="v">${esc(String(item.value))}</div><div class="s">${esc(item.sub||"")}</div></div>`).join("")}</div>`}
+function renderInsightsCharts(force=false){
+const healthEl=document.getElementById("healthChartCard");
+const priorityEl=document.getElementById("priorityChartCard");
+const issueEl=document.getElementById("issueChartCard");
+const opsEl=document.getElementById("opsChartCard");
+const scopeEl=document.getElementById("insightsScope");
+if(!healthEl||!priorityEl||!issueEl||!opsEl)return;
+const panel=currentPanel();
+const rows=currentPanelRows();
+const dbBucket=activeDbBucket();
+const quotaBucket=activeQuotaBucket();
+const priorityBucket=activePriorityBucket();
+const deleteBucket=activeDeleteBucket();
+const scope=panel?`当前工作区 ${panel.name}`:"全部面板";
+const counts={active:healthyActiveRows(rows).length,standby:rows.filter(r=>String(r.status_key||"")==="standby").length,closed:rows.filter(r=>String(r.status_key||"")==="closed"&&!isQuotaTrackedRow(r)).length,invalid_401:Number(dbBucket.invalid_401||0),invalid_quota:Number(quotaBucket.invalid_quota||priorityBucket.quota_exhausted||0),unknown:rows.filter(r=>String(r.status_key||"")==="unknown").length};
+const total=rows.length||Object.values(counts).reduce((a,b)=>a+Number(b||0),0);
+const riskTotal=Number(counts.invalid_401||0)+Number(counts.invalid_quota||0)+Number(counts.unknown||0);
+const healthyRate=total?Math.round(Number(counts.active||0)*100/total):0;
+const nextTask=allScheduledTasks()[0]||null;
+const renderKey=JSON.stringify({scope:panel?panel.id:"all",counts,priorityBucket,deleteBucket,nextTask,updated:(PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0});
+if(!force&&INSIGHTS_RENDER_KEY===renderKey)return;
+INSIGHTS_RENDER_KEY=renderKey;
+if(scopeEl)scopeEl.textContent=`${scope} · 展示看板模式：健康、分层与 401 核查统一概览，低频操作默认折叠。`;
+const healthParts=[{key:"active",label:"健康",value:counts.active,color:chartColor("active")},{key:"standby",label:"备用",value:counts.standby,color:chartColor("standby")},{key:"closed",label:"停用",value:counts.closed,color:chartColor("closed")},{key:"invalid_401",label:"401",value:counts.invalid_401,color:chartColor("invalid_401")},{key:"invalid_quota",label:"低层",value:counts.invalid_quota,color:chartColor("invalid_quota")},{key:"unknown",label:"未知",value:counts.unknown,color:chartColor("unknown")}];
+healthEl.innerHTML=`<div class="chart-head"><div><div class="chart-title">账号健康占比</div><div class="chart-sub">${esc(scope)} · 共 ${total} 个账号</div></div><div class="chart-meta">健康率 ${healthyRate}%</div></div><div class="donut-wrap"><div class="donut-viz" style="--donut:${donutGradient(healthParts)}"><div class="donut-center"><div class="big">${esc(String(counts.active))}</div><div class="small">健康</div></div></div>${renderLegend(healthParts)}</div>`;
+const priorityItems=["d0","d1","d2","d3","d4","d5","d6"].map((key,idx)=>({label:key.toUpperCase(),value:Number(priorityBucket[key]||0),color:`linear-gradient(90deg,hsl(${205+idx*9} 78% 62%),hsl(${205+idx*9} 70% 42%))`}));
+priorityEl.innerHTML=`<div class="chart-head"><div><div class="chart-title">账号分层</div><div class="chart-sub">已纳入 ${Number(priorityBucket.tracked||0)} · 缺重置 ${Number(priorityBucket.reset_at_missing||0)}</div></div><div class="chart-meta">D 桶排序</div></div>${Number(priorityBucket.tracked||0)>0?renderBarList(priorityItems):'<div class="chart-empty">暂无分层数据<br>先刷新账号列表或同步状态库</div>'}`;
+const reasons=(deleteBucket.review_by_reason)||{};
+const issueItems=[{label:"凭证",value:Number(reasons.token_expired||0),color:"linear-gradient(180deg,#ff8ab5,#d94d75)"},{label:"会话",value:Number(reasons.invalid_session||0),color:"linear-gradient(180deg,#f5b46c,#cb7a25)"},{label:"停用",value:Number(reasons.deactivated||0),color:"linear-gradient(180deg,#9ab3c6,#607a8e)"},{label:"其他",value:Number(reasons.other_401||0)+Number(reasons.credential_issue||0),color:"linear-gradient(180deg,#8da2ff,#5262bd)"},{label:"未知",value:Number(reasons.unknown||0),color:"linear-gradient(180deg,#70c8f6,#2e78a8)"}];
+issueEl.innerHTML=`<div class="chart-head"><div><div class="chart-title">401 核查构成</div><div class="chart-sub">24h新增 ${Number(deleteBucket.last_24h||0)} · 7天 ${Number(deleteBucket.last_7d||0)} · 今日救援 ${Number(deleteBucket.rescue_due||0)}</div></div><div class="chart-meta">核查 ${Number(deleteBucket.review_count||0)}</div></div>${renderMiniBars(issueItems)}`;
+const opsKpis=[{label:"健康率",value:`${healthyRate}%`,sub:`健康 ${counts.active} / 总数 ${total}`},{label:"风险账号",value:riskTotal,sub:`401 ${counts.invalid_401} · 低层 ${counts.invalid_quota}`},{label:"备用池",value:counts.standby,sub:`停用 ${counts.closed} · 未知 ${counts.unknown}`}];
+const opsBars=[{label:"健康",value:counts.active,color:"linear-gradient(90deg,#3fc58b,#1f9c6b)"},{label:"备用",value:counts.standby,color:"linear-gradient(90deg,#8d7cf6,#5965d8)"},{label:"401",value:counts.invalid_401,color:"linear-gradient(90deg,#ff8ab5,#d94d75)"},{label:"低层",value:counts.invalid_quota,color:"linear-gradient(90deg,#f2c36b,#dc8c27)"}];
+const nextText=nextTask?`${nextTask.panel_name} · ${nextRunKindLabel(nextTask.kind)} · ${formatTs(nextTask.at)} · ${formatRemaining(nextTask.at)}`:"自动调度暂无待执行任务";
+opsEl.innerHTML=`<div class="chart-head"><div><div class="chart-title">运营态势</div><div class="chart-sub">纯展示视图 · 操作区未展开时不显示勾选列</div></div><div class="chart-meta">看板模式</div></div>${renderKpiPills(opsKpis)}<div class="ops-meter" style="--ok:${healthyRate}%"></div><div style="margin-top:12px">${renderBarList(opsBars)}</div><div class="ops-next">下一条任务：${esc(nextText)}</div>`;
+}
+function renderActionsVisibility(){const section=document.getElementById("actionsSection");const btn=document.getElementById("btnToggleActions");if(section)section.classList.toggle("collapsed",!!ACTIONS_COLLAPSED);document.body.classList.toggle("display-mode",!!ACTIONS_COLLAPSED);document.body.classList.toggle("actions-open",!ACTIONS_COLLAPSED);if(ACTIONS_COLLAPSED&&SEL.size){SEL.clear();draw()}if(btn)btn.textContent=ACTIONS_COLLAPSED?"展开操作":"收起操作";renderSectionNav();syncSectionNavActive()}
+function renderDetailsVisibility(){const btn=document.getElementById("btnToggleDetails");document.body.classList.toggle("details-collapsed",!!DETAILS_COLLAPSED);if(btn)btn.textContent=DETAILS_COLLAPSED?"展开详细数据":"收起详细数据";if(!DETAILS_COLLAPSED)draw();renderSectionNav();syncSectionNavActive()}
+function renderHero(auto=AUTO_STATE){const grid=document.getElementById("heroGrid");if(!grid)return;const panel=currentPanel();const rows=currentPanelRows();const filtered=frows();const dbBucket=activeDbBucket();const quotaBucket=activeQuotaBucket();const priorityBucket=activePriorityBucket();const healthy=healthyActiveRows(rows).length;const scope=panel?panel.name:"全部面板";const standby=rows.filter(r=>r.status_key==="standby").length;const totalInScope=panel?rows.length:(SUM.total||ROWS.length);const cards=[{label:"当前工作区",value:scope,sub:`${panel?"手动操作只作用这个面板":"当前为全局视角"}`},{label:"健康可用账号",value:String(healthy),sub:`在线 ${Number(dbBucket.present_remote||rows.length)} · 备用 ${Number(dbBucket.standby||standby)}`},{label:"当前筛选",value:`${filtered.length} / ${totalInScope}`,sub:ACTIONS_COLLAPSED?"当前筛选结果，仅作为展示视图":(SEL.size?`已勾选 ${SEL.size} 个账号`:"操作区已展开，可勾选处理")},{label:"异常概况",value:`401 ${Number(dbBucket.invalid_401||priorityBucket.invalid_401||0)}`,sub:`额度低层 ${Number(quotaBucket.invalid_quota||0)} · 待恢复 ${Number(quotaBucket.due_now||0)}`}];grid.innerHTML=cards.map(card=>`<div class="hero-card"><div class="hero-label">${esc(card.label)}</div><div class="hero-value">${esc(card.value)}</div><div class="hero-sub">${esc(card.sub)}</div></div>`).join("")}
 function renderStatusStrip(auto=AUTO_STATE,force=false){const wrap=document.getElementById("statusStrip");if(!wrap)return;const tasks=allScheduledTasks();const nextTask=tasks[0]||null;const cards=[{tone:(auto&&auto.running)?"ok":"off",label:"调度器",value:(auto&&auto.running)?"运行中":"已停止",sub:(auto&&auto.status)||"未启动"},{tone:nextTask?"warn":"off",label:"下一条任务",value:nextTask?`${nextTask.panel_name} · ${nextRunKindLabel(nextTask.kind)}`:"暂无待执行任务",sub:nextTask?`${formatTs(nextTask.at)} · ${formatRemaining(nextTask.at)}`:"请先启动自动调度"}];const key=JSON.stringify({running:auto&&auto.running,status:auto&&auto.status,next:nextTask});if(!force&&STATUS_STRIP_RENDER_KEY===key)return;STATUS_STRIP_RENDER_KEY=key;wrap.innerHTML=cards.map(card=>`<div class="status-card ${esc(card.tone)}"><div class="k">${esc(card.label)}</div><div class="v">${esc(card.value)}</div><div class="s">${esc(card.sub)}</div></div>`).join("")}
-function renderTaskStack(force=false){const grid=document.getElementById("taskStackGrid");const line=document.getElementById("taskStackLine");if(!grid||!line)return;const panels=configuredPanels();const current=currentPanel();const last=(AUTO_STATE&&AUTO_STATE.last_summary)||{};const lastPanels=Array.isArray(last.panels)?last.panels:[];const lastOk=lastPanels.filter(item=>item&&item.ok).length;const lastFail=lastPanels.filter(item=>item&&!item.ok).length;const lastTrigger=triggerLabel(last.trigger);const lastAt=Number(last.updated_at||0);const cards=panels.length?panels.map(panel=>{const schedule=scheduleForPanel(panel.id);const enabled=schedule.enabled!==false&&panel.enabled!==false;const currentMark=current&&current.id===panel.id;const stack=scheduleTaskStack(schedule);const nextItem=stack[0]||null;const listHtml=stack.length?stack.map((item,idx)=>`<div class="task-stack-item kind-${esc(String(item.kind||""))}${idx===0?" is-next":""}"><div class="task-stack-order">#${idx+1}</div><div><div class="task-stack-kind">${esc(nextRunKindLabel(item.kind))}</div><div class="task-stack-time">${esc(formatTs(item.at))} · ${esc(formatRemaining(item.at))}</div></div></div>`).join(""):`<div class="task-stack-item"><div class="task-stack-order">#-</div><div><div class="task-stack-kind">暂无待执行任务</div><div class="task-stack-time">${enabled?"等待调度器重新计算":"当前面板已停用"}</div></div></div>`;const foot=[];if(Number(schedule.last_401_run_at||0)>0)foot.push(`上次401 ${formatTs(schedule.last_401_run_at)}`);if(Number(schedule.last_run_at||0)>0)foot.push(`上次大巡检 ${formatTs(schedule.last_run_at)}`);if(Number(schedule.last_frontier_run_at||0)>0)foot.push(`上次前沿 ${formatTs(schedule.last_frontier_run_at)}`);if(Number(schedule.next_recovery_at||0)>0)foot.push(`恢复检查窗口 ${formatTs(schedule.next_recovery_at)}`);return`<div class="task-stack-card${currentMark?" current":""}${enabled?"":" disabled"}"><div class="task-stack-head"><div class="task-stack-title">${esc(panel.name||panel.id)}</div><div class="task-stack-badges"><span class="task-stack-badge${currentMark?" current":""}">${currentMark?"当前工作区":"启用面板"}</span><span class="task-stack-badge ${enabled?"ok":"off"}">${enabled?"调度中":"已停用"}</span></div></div><div class="task-stack-next">${nextItem?`下一条：${esc(nextRunKindLabel(nextItem.kind))} · ${esc(formatTs(nextItem.at))} · ${esc(formatRemaining(nextItem.at))}`:"当前没有排队任务"}</div><div class="task-stack-list">${listHtml}</div><div class="task-stack-foot">${esc(foot.join(" · ")||"等待下一次调度窗口")}</div></div>`}).join(""):`<div class="task-stack-card"><div class="task-stack-head"><div class="task-stack-title">默认工作区</div><div class="task-stack-badges"><span class="task-stack-badge off">单面板模式</span></div></div><div class="task-stack-next">还没有独立面板卡片。</div><div class="task-stack-list"><div class="task-stack-item"><div class="task-stack-order">#-</div><div><div class="task-stack-kind">新增面板后这里会显示任务栈</div><div class="task-stack-time">当前界面仍可使用自动调度，但不会按面板拆开展示。</div></div></div></div><div class="task-stack-foot">建议至少配置 Team池 和 普号池两个工作区，便于观察任务顺序。</div></div>`;const key=JSON.stringify({running:AUTO_SCHEDULE&&AUTO_SCHEDULE.running,current:(current&&current.id)||"",panels:(AUTO_SCHEDULE&&AUTO_SCHEDULE.panels)||{},last});if(!force&&line.dataset.renderKey===key)return;line.dataset.renderKey=key;grid.innerHTML=cards;const enabledPanels=panels.filter(panel=>scheduleForPanel(panel.id).enabled!==false&&panel.enabled!==false);const totalTasks=enabledPanels.reduce((sum,panel)=>sum+scheduleTaskStack(scheduleForPanel(panel.id)).length,0);line.textContent=enabledPanels.length?`当前共 ${enabledPanels.length} 个启用面板，排队中的自动任务 ${totalTasks} 个。${lastAt?`最近完成 ${lastTrigger} · ${formatTs(lastAt)} · 成功面板 ${lastOk}${lastFail?` · 失败 ${lastFail}`:""}`:"最近还没有完成的自动任务。"}自动任务明细已经统一集中在这里。`:`当前没有启用中的自动调度面板。`}
-function draw(){const rows=frows();const tb=document.getElementById("rowsBody");if(!rows.length){tb.innerHTML='<tr><td colspan="6">无数据</td></tr>'}else{tb.innerHTML=rows.map(r=>{const pDetail=priorityDetail(r);const err=errorTextForRow(r);const quotaTracked=isQuotaTrackedRow(r);const statusNote=quotaTracked?"已降到额度低层，等待后续恢复检查":(String(r.status_key||"")==="invalid_401"?"保留在 401 核查链中":"");return`<tr class="${SEL.has(r.row_key)?"sel":""}" data-key="${esc(r.row_key)}"><td><input type="checkbox" data-key="${esc(r.row_key)}" ${SEL.has(r.row_key)?"checked":""}></td><td title="${esc(r.account||r.name||"-")}" class="wrap"><div class="cell-main">${esc(r.name||r.account||"-")}</div><div class="cell-sub">${esc(r.account&&r.account!==r.name?r.account:"")}</div></td><td class="wrap"><div class="status-cell">${statusBadge(r)}${statusNote?`<div class="status-note">${esc(statusNote)}</div>`:""}</div></td><td class="wrap" title="${esc(pDetail)}"><div class="cell-main">${esc(r.priority_label||"-")}</div><div class="cell-sub">${esc(pDetail)}</div></td><td class="wrap" title="${esc(r.usage||"")}"><div class="cell-main">${esc(r.usage||"暂无额度详情")}</div></td><td class="wrap" title="${esc(err)}"><div class="cell-main">${esc(err||"状态正常")}</div><div class="cell-sub">${esc(r.disabled_reason_label||"")}</div></td></tr>`}).join("")}const panel=currentPanel();const panelRows=currentPanelRows();document.getElementById("footLeft").textContent=panel?`当前面板 ${panel.name}，显示 ${rows.length} / ${panelRows.length} 个账号`:`显示 ${rows.length} / ${SUM.total||0} 个账号`;syncSectionNavActive()}
-function emptyDeleteBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,last_24h:0,last_7d:0,total:0,review_count:0,review_by_reason:{token_expired:0,invalid_session:0,credential_issue:0,deactivated:0,other_401:0,unknown:0},by_source:{manual_delete:0,auto_401_delete:0,auto_401_close:0,auto_401_mark:0,auto_quota_delete:0},last_event:null}}
-function reviewReasonLabel(kind){return({token_expired:"凭证过期",invalid_session:"会话失效",credential_issue:"登录失效",deactivated:"账号停用",other_401:"其他401",unknown:"未分类"}[String(kind||"")]||"未分类")}
-function emptyPriorityBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,d0:0,d1:0,d2:0,d3:0,d4:0,d5:0,d6:0,reset_at_missing:0,quota_exhausted:0,invalid_401:0,tracked:0}}
-function emptyDbBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,db_path:"",total:0,present_remote:0,missing_remote:0,enabled:0,standby:0,invalid_401:0,quota_exhausted:0,usage_missing:0,panels:0}}
-function emptyQuotaBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,invalid_quota:0,pending_recovery:0,reset_known:0,due_now:0,standby_quota:0,next_reset_at:0,next_recovery_at:0,auto_recover_enabled:false}}
-function formatTs(ts){const n=Number(ts||0);if(!n)return"暂无";const d=new Date(n*1000);if(Number.isNaN(d.getTime()))return"暂无";const p=v=>String(v).padStart(2,"0");return`${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`}
-function deleteSourceLabel(src){return({manual_delete:"手动删除",auto_401_delete:"自动401删除",auto_401_close:"自动401停用",auto_401_mark:"自动401标记",auto_quota_delete:"自动额度删除"}[String(src||"")]||String(src||"未知来源"))}
-function activeDeleteBucket(){const panel=currentPanel();if(!panel)return DELETE_STATS.global||emptyDeleteBucket();const panels=(DELETE_STATS&&DELETE_STATS.panels)||{};return panels[panel.id]||emptyDeleteBucket(panel.id,panel.name)}
-function activePriorityBucket(){const panel=currentPanel();if(!panel)return PRIORITY_STATS.global||emptyPriorityBucket();const panels=(PRIORITY_STATS&&PRIORITY_STATS.panels)||{};return panels[panel.id]||emptyPriorityBucket(panel.id,panel.name)}
-function activeDbBucket(){const panel=currentPanel();if(!panel)return DB_STATE.global||emptyDbBucket();const panels=(DB_STATE&&DB_STATE.panels)||{};return panels[panel.id]||emptyDbBucket(panel.id,panel.name)}
-function activeQuotaBucket(){const panel=currentPanel();if(!panel)return QUOTA_STATS.global||emptyQuotaBucket();const panels=(QUOTA_STATS&&QUOTA_STATS.panels)||{};return panels[panel.id]||emptyQuotaBucket(panel.id,panel.name)}
-function export401FilenameFromHeader(resp, fallback){const cd=resp.headers.get("Content-Disposition")||"";const m=cd.match(/filename=\"?([^\";]+)\"?/i);return m&&m[1]?m[1]:fallback}
-async function export401Review(reasonKind){const globalBucket=(DELETE_STATS&&DELETE_STATS.global)||emptyDeleteBucket();const byReason=globalBucket.review_by_reason||{};const count=Number(byReason[reasonKind]||0);const reasonLabel=reviewReasonLabel(reasonKind);if(count<=0){document.getElementById("actionLine").textContent=`当前全局没有可导出的${reasonLabel}名单`;return}try{document.getElementById("actionLine").textContent=`正在导出全部${reasonLabel}名单...`;const params=new URLSearchParams();params.set("reason_kind",reasonKind);const resp=await fetch(`/api/review-401-export?${params.toString()}`,{credentials:"same-origin"});if(resp.status===401){showLogin("未登录或会话已过期，请重新登录。");return}if(!resp.ok){let text="";try{text=await resp.text()}catch(_){}throw new Error(text||`HTTP ${resp.status}`)}const blob=await resp.blob();const href=URL.createObjectURL(blob);const a=document.createElement("a");a.href=href;a.download=export401FilenameFromHeader(resp,`${reasonKind}-review-401.json`);document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),1000);document.getElementById("actionLine").textContent=`已导出全部${reasonLabel}名单，共 ${count} 条`}catch(e){document.getElementById("actionLine").textContent=`导出失败: ${e.message}`}}
-function renderDeleteStats(force=false){const grid=document.getElementById("deleteStatsGrid");const line=document.getElementById("deleteStatsLine");const recentEl=document.getElementById("deleteStatsRecent");if(!grid||!line||!recentEl)return;const panel=currentPanel();const bucket=activeDeleteBucket();const globalBucket=(DELETE_STATS&&DELETE_STATS.global)||emptyDeleteBucket();const bySource=bucket.by_source||{};const byReason=bucket.review_by_reason||{};const globalByReason=globalBucket.review_by_reason||{};const last=bucket.last_event||null;const reviewCount=Number(bucket.review_count||0);const unknownCount=Number(byReason.unknown||0)+Number(byReason.other_401||0)+Number(byReason.credential_issue||0);const scope=panel?`当前面板 ${panel.name}`:"全部面板";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,recent:(DELETE_STATS&&DELETE_STATS.recent_events)||[],review:(DELETE_STATS&&DELETE_STATS.recent_review_entries)||[]});if(!force&&key===DELETE_STATS_RENDER_KEY)return;DELETE_STATS_RENDER_KEY=key;const cards=[{label:"24小时新增",value:Number(bucket.last_24h||0),sub:"新增账号"},{label:"7天新增",value:Number(bucket.last_7d||0),sub:scope},{label:"凭证过期",value:Number(byReason.token_expired||0),sub:`全局 ${Number(globalByReason.token_expired||0)}`},{label:"会话失效",value:Number(byReason.invalid_session||0),sub:`全局 ${Number(globalByReason.invalid_session||0)}`},{label:"工作区停用",value:Number(byReason.deactivated||0),sub:`全局 ${Number(globalByReason.deactivated||0)}`},{label:"未分类401",value:unknownCount,sub:"待复核"},{label:"最近处理",value:last?`${Number(last.count||0)} 个`:"暂无",sub:last?`${last.panel_name||scope} · ${formatTs(last.ts)}`:"暂无"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");const started=formatTs(DELETE_STATS&&DELETE_STATS.tracking_started_at);line.textContent=`${scope} · 当前核查名单 ${reviewCount} 条；自动删除 ${Number(bySource.auto_401_delete||0)} 条，自动标记 ${Number(bySource.auto_401_mark||0)} 条。统计开始于 ${started}。`;const review=Array.isArray(DELETE_STATS&&DELETE_STATS.recent_review_entries)?DELETE_STATS.recent_review_entries:[];recentEl.textContent=review.length?`最近加入核查名单: ${review.slice(0,3).map(item=>`${formatTs(item.last_seen_at)} ${item.panel_name||item.panel_id||"-"} ${reviewReasonLabel(item.reason_kind)} ${item.account||item.name}`).join(" | ")}`:"暂无401核查名单记录。"}
-function renderPriorityStats(force=false){const grid=document.getElementById("priorityStatsGrid");const line=document.getElementById("priorityStatsLine");if(!grid||!line)return;const panel=currentPanel();const bucket=activePriorityBucket();const dbBucket=activeDbBucket();const scope=panel?`当前面板 ${panel.name}`:"全部面板";const schedule=panel?scheduleForPanel(panel.id):null;const nextFrontier=schedule&&Number(schedule.next_frontier_run_at||0)>0?formatTs(schedule.next_frontier_run_at):"暂无";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,dbBucket,updated_at:(PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0});if(!force&&key===PRIORITY_STATS_RENDER_KEY)return;PRIORITY_STATS_RENDER_KEY=key;const cards=[{label:"已纳入分层",value:Number(bucket.tracked||0),sub:`在线 ${Number(dbBucket.present_remote||0)}`},{label:"D0",value:Number(bucket.d0||0),sub:"最高层"},{label:"D1",value:Number(bucket.d1||0),sub:"次高层"},{label:"D2",value:Number(bucket.d2||0),sub:"近两天重置"},{label:"D3",value:Number(bucket.d3||0),sub:"中段层"},{label:"D4",value:Number(bucket.d4||0),sub:"中后段"},{label:"D5",value:Number(bucket.d5||0),sub:"后段层"},{label:"D6",value:Number(bucket.d6||0),sub:"最后使用"},{label:"额度低层",value:Number(bucket.quota_exhausted||0),sub:"降级等待恢复"},{label:"401停用",value:Number(bucket.invalid_401||0),sub:"不参与轮询"},{label:"缺重置",value:Number(bucket.reset_at_missing||0),sub:"待补 usage"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");if(Number(bucket.tracked||0)<=0){line.textContent=`${scope} · 还没有拿到优先级分层数据，先执行一次“同步状态库”或“刷新账号列表”。`;return}line.textContent=panel?`${scope} · 最近同步 ${formatTs((PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0)} · 下次前沿额度检测 ${nextFrontier}。规则：先看 D 桶，再按同桶内 reset 时间精排。`:`${scope} · 最近同步 ${formatTs((PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0)}。规则：先看 D 桶，再按同桶内 reset 时间精排。`}
-function renderQuotaStats(force=false){const grid=document.getElementById("quotaStatsGrid");const line=document.getElementById("quotaStatsLine");if(!grid||!line)return;const panel=currentPanel();const bucket=activeQuotaBucket();const dbBucket=activeDbBucket();const scope=panel?`当前面板 ${panel.name}`:"全部面板";const schedule=panel?scheduleForPanel(panel.id):null;const nextRecovery=schedule&&Number(schedule.next_recovery_at||0)>0?formatTs(schedule.next_recovery_at):(bucket.next_recovery_at?formatTs(bucket.next_recovery_at):"暂无");const key=JSON.stringify({scope:panel?panel.id:"all",bucket,dbBucket,enabled:QUOTA_CHECKS_ENABLED});if(!force&&key===QUOTA_STATS_RENDER_KEY)return;QUOTA_STATS_RENDER_KEY=key;if(!QUOTA_CHECKS_ENABLED){grid.innerHTML=`<div class="delete-card"><div class="k">额度功能状态</div><div class="v">已暂停</div><div class="s">${esc(scope)}</div></div>`;line.textContent=`${scope} · ${QUOTA_DISABLED_MESSAGE}`;return}const cards=[{label:"额度低层",value:Number(bucket.invalid_quota||0),sub:"当前总数"},{label:"已记录 reset",value:Number(bucket.reset_known||0),sub:`usage空白 ${Number(dbBucket.usage_missing||0)}`},{label:"到点待复查",value:Number(bucket.due_now||0),sub:bucket.auto_recover_enabled?"自动重检":"仅手动触发"},{label:"下次恢复检查",value:(bucket.next_recovery_at?formatTs(bucket.next_recovery_at):"暂无"),sub:`最近 reset ${bucket.next_reset_at?formatTs(bucket.next_reset_at):"暂无"}`},{label:"备用池低层",value:Number(bucket.standby_quota||0),sub:scope},{label:"401停用",value:Number(dbBucket.invalid_401||0),sub:"独立统计"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");line.textContent=`${scope} · 额度低层账号保持启用，但不会进入前沿窗口；恢复检查只复查 reset 已到的账号。`}
-function head(auto=AUTO_STATE,force=false){const panel=currentPanel();const panelRows=currentPanelRows();const dbBucket=activeDbBucket();const quotaBucket=activeQuotaBucket();const priorityBucket=activePriorityBucket();const healthy=healthyActiveRows(panelRows).length;const closed=panelRows.filter(r=>String(r.status_key||"")==="closed").length;const standby=panelRows.filter(r=>String(r.status_key||"")==="standby").length;const invalid401=Number(dbBucket.invalid_401||priorityBucket.invalid_401||0);const quotaLow=Number(quotaBucket.invalid_quota||priorityBucket.quota_exhausted||dbBucket.quota_exhausted||0);document.getElementById("summaryLine").textContent=panel?`当前工作区 ${panel.name} · 可用 ${healthy} · 普通停用 ${closed} · 备用 ${standby} · 401 ${invalid401} · 额度低层 ${quotaLow}`:`全部面板视图 · 可用 ${healthyActiveRows(ROWS).length} · 401 ${Number(((DB_STATE&&DB_STATE.global)||{}).invalid_401||0)} · 额度低层 ${Number((((QUOTA_STATS&&QUOTA_STATS.global)||{}).invalid_quota)||0)} · 面板 ${SUM.panels||0}`;document.getElementById("autoLine").textContent=`自动调度状态: ${(auto&&auto.status)||"未启动"} (${auto&&auto.running?"运行中":"停止"})`;renderHero(auto);renderStatusStrip(auto,force);renderTaskStack(force);renderDeleteStats(force);renderPriorityStats(force);renderQuotaStats(force);syncSectionNavActive()}
-function sync(s){if(!s)return;wcfg(s.config||{});ROWS=Array.isArray(s.rows)?s.rows:[];SUM=s.summary||SUM;AUTO_STATE=s.auto||{};AUTO_SCHEDULE=s.auto_schedule||AUTO_SCHEDULE;DELETE_STATS=s.deletion_stats||DELETE_STATS;PRIORITY_STATS=s.priority_stats||PRIORITY_STATS;DB_STATE=s.credential_db||DB_STATE;QUOTA_STATS=s.quota_stats||QUOTA_STATS;const ns=new Set(ROWS.map(x=>x.row_key));for(const n of Array.from(SEL)){if(!ns.has(n))SEL.delete(n)}head(AUTO_STATE,true);draw()}
-async function j(url,opt){const r=await fetch(url,opt);let d={};try{d=await r.json()}catch(_){d={}}if(r.status===401){const e=new Error("未登录或会话已过期，请重新登录。");e.code=401;throw e}if(!r.ok||d&&d.ok===false)throw new Error((d&&d.error)||`HTTP ${r.status}`);return d}
-function detectRows(){const s=Array.from(SEL);return s.length?s:frows().map(x=>x.row_key)}
-
-function formatETA(s){if(s==null||s<0)return"计算中...";if(s===0)return"即将完成";s=Math.round(s);if(s<60)return s+"秒";if(s<3600){return Math.floor(s/60)+"分"+s%60+"秒"}return Math.floor(s/3600)+"时"+Math.floor((s%3600)/60)+"分"}
-function formatElapsed(t){if(!t||t<=0)return"";const s=Math.round(Date.now()/1000-t);if(s<0)return"";if(s<60)return s+"秒";if(s<3600)return Math.floor(s/60)+"分"+s%60+"秒";return Math.floor(s/3600)+"时"+Math.floor((s%3600)/60)+"分"}
-
-const EXTRA_LABELS={"invalid_401":"401无效","invalid_quota":"额度耗尽","live_401":"当前401总数","live_quota":"当前额度耗尽总数","live_active":"当前活跃","live_closed":"当前已关闭","handled_401":"已处理401","handled_quota":"已处理额度","refill_enabled":"已补位","next_scan_in":"下次任务(秒)","next_event":"下次任务","panel_name":"当前面板","panel_index":"面板序号","panel_total":"面板总数"};
-const BAD_KEYS=new Set(["invalid_401","invalid_quota","live_401","live_quota"]);
-
-let PROGRESS_TIMER=null;
-function stopProgressPoll(){if(PROGRESS_TIMER){clearInterval(PROGRESS_TIMER);PROGRESS_TIMER=null}LAST_PROGRESS_OP=""}
-function showProgressBar(){document.getElementById("progressWrap").classList.add("active")}
-function hideProgressBar(){document.getElementById("progressWrap").classList.remove("active")}
-
-function updateProgressUI(p){
-if(!p||!p.op)return;
-const wrap=document.getElementById("progressWrap");
-const textEl=document.getElementById("progressText");
-const barEl=document.getElementById("progressBar");
-const detailEl=document.getElementById("progressDetail");
-const statsEl=document.getElementById("progressStats");
-const total=Number(p.total||0);const done=Number(p.done||0);
-const success=Number(p.success||0);const failed=Number(p.failed||0);
-const pct=total>0?Math.min(100,Math.floor(done*100/total)):0;
-const label=p.op_label||p.op||"处理中";
-const phase=p.phase||"";const phaseIdx=Number(p.phase_index||0);const phaseTotal=Number(p.phase_total||0);
-const eta=p.eta_seconds;const startedAt=p.started_at||0;const msg=p.message||"";
-const extra=p.extra||{};
-const panelName=String(extra.panel_name||"").trim();
-const nextEvent=String(extra.next_event||"").trim();
-
-wrap.classList.add("active");
-barEl.style.width=pct+"%";
-barEl.textContent=pct>5?(pct+"%"):"";
-
-let title=[`<b>${esc(label)}</b>`];
-if(panelName)title.push(`面板 ${esc(panelName)}`);
-if(phaseTotal>1&&phase)title.push(`阶段${phaseIdx}/${phaseTotal}: ${esc(phase)}`);
-title.push(`${done}/${total} (${pct}%)`);
-textEl.innerHTML=title.join(" — ");
-
-let det=[];
-det.push(`成功: ${success}`);
-if(failed>0)det.push(`<span style="color:#d73662">失败: ${failed}</span>`);
-det.push(`预计剩余: <b>${formatETA(eta)}</b>`);
-if(startedAt>0)det.push(`已用: ${formatElapsed(startedAt)}`);
-if(nextEvent)det.push(`下一步: ${esc(nextRunKindLabel(nextEvent))}`);
-if(msg)det.push(esc(msg));
-if(p.last_name&&p.running)det.push(`最新: ${esc(p.last_name).substring(0,30)}`);
-detailEl.innerHTML=det.join(" &nbsp;|&nbsp; ");
-const keys=Object.keys(extra);
-if(keys.length){
-let html="";
-for(const k of keys){
-const v=extra[k];if(v===null||v===undefined)continue;
-const lbl=EXTRA_LABELS[k]||k;
-const bad=BAD_KEYS.has(k)&&Number(v)>0;
-html+=`<span class="ps-item${bad?" bad":""}">${esc(lbl)}: <b>${esc(String(v))}</b></span>`;
+function draw(){
+const tb=document.getElementById("rowsBody");
+const panel=currentPanel();
+const panelRows=currentPanelRows();
+if(DETAILS_COLLAPSED){
+ if(tb)tb.innerHTML="";
+ const totalInScope=panel?panelRows.length:(SUM.total||ROWS.length);
+ document.getElementById("footLeft").textContent=panel?`当前面板 ${panel.name}，详细数据已折叠（共 ${totalInScope} 个账号）`:`详细数据已折叠（共 ${totalInScope} 个账号）`;
+ syncSectionNavActive();
+ return;
 }
-statsEl.innerHTML=html;
-}else{statsEl.innerHTML=""}
-}
-
-async function pollProgressOnce(){
-try{const d=await j("/api/progress");const p=d.progress||{};const op=String(p.op||"");if(LAST_PROGRESS_OP&&LAST_PROGRESS_OP!=="auto_wait"&&(op==="auto_wait"||!op)){try{const s=await j("/api/state");if(s.state)sync(s.state)}catch(_){}}LAST_PROGRESS_OP=op;if(!p.op)return false;updateProgressUI(p);return!!p.running}
-catch(e){if(e.code===401){showLogin(e.message);stopProgressPoll()}return false}
-}
-
-async function startProgressPoll(){stopProgressPoll();showProgressBar();await pollProgressOnce();
-PROGRESS_TIMER=setInterval(async()=>{const r=await pollProgressOnce();if(!r&&PROGRESS_TIMER){setTimeout(()=>{if(!PROGRESS_TIMER)return;hideProgressBar();stopProgressPoll()},4000)}},600)}
-
-const OPS_WITH_PROGRESS=new Set(["refresh","db_sync","check_401","check_quota","check_all","frontier_quota_check","quota_recheck_due","close","recover_closed","add_standby","remove_standby","delete","manual_patrol","auto_start"]);
-
-async function run(a,needSel=false,ask=""){
-try{
-if(a==="check_quota"&&!QUOTA_CHECKS_ENABLED){document.getElementById("actionLine").textContent=QUOTA_DISABLED_MESSAGE;return}
-let names=[];
-if(["check_401","check_quota","check_all"].includes(a)){names=detectRows()}
-else if(needSel){names=Array.from(SEL);if(!names.length){alert("请先勾选账号");return}}
-if(ask&&!window.confirm(ask))return;
-document.getElementById("actionLine").textContent="执行中...";
-if(OPS_WITH_PROGRESS.has(a))await startProgressPoll();
-const d=await j("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:a,config:rcfg(),selected_rows:names,active_panel_id:ACTIVE_PANEL_ID||""})});
-if(d.state)sync(d.state);
-if(OPS_WITH_PROGRESS.has(a)){await pollProgressOnce();setTimeout(()=>{stopProgressPoll();hideProgressBar()},4000)}
-document.getElementById("actionLine").textContent=d.message||"执行完成";
-}catch(e){stopProgressPoll();hideProgressBar();if(e.code===401){showLogin(e.message);return}document.getElementById("actionLine").textContent=`失败: ${e.message}`}}
-
-/* 自动巡检进度轮询：启动后持续轮询直到手动停止 */
-let AUTO_PROGRESS_TIMER=null;
-function startAutoProgressPoll(){
-if(AUTO_PROGRESS_TIMER)return;
-showProgressBar();
-AUTO_PROGRESS_TIMER=setInterval(async()=>{try{await pollProgressOnce()}catch(_){}},1000);
-}
-function stopAutoProgressPoll(){if(AUTO_PROGRESS_TIMER){clearInterval(AUTO_PROGRESS_TIMER);AUTO_PROGRESS_TIMER=null}hideProgressBar()}
-
+const rows=frows();
+if(!rows.length){tb.innerHTML=`<tr><td colspan="${ACTIONS_COLLAPSED?5:6}">无数据</td></tr>`}else{tb.innerHTML=rows.map(r=>{const pDetail=priorityDetail(r);const err=errorTextForRow(r);const quotaTracked=isQuotaTrackedRow(r);const statusNote=quotaTracked?"已降到额度低层，等待后续恢复检查":(String(r.status_key||"")==="invalid_401"?"保留在 401 核查链中":"");return`<tr class="${(!ACTIONS_COLLAPSED&&SEL.has(r.row_key))?"sel":""}" data-key="${esc(r.row_key)}"><td class="select-cell"><input type="checkbox" data-key="${esc(r.row_key)}" ${SEL.has(r.row_key)?"checked":""}></td><td title="${esc(r.account||r.name||"-")}" class="wrap"><div class="cell-main">${esc(r.name||r.account||"-")}</div><div class="cell-sub">${esc(r.account&&r.account!==r.name?r.account:"")}</div></td><td class="wrap"><div class="status-cell">${statusBadge(r)}${statusNote?`<div class="status-note">${esc(statusNote)}</div>`:""}</div></td><td class="wrap" title="${esc(pDetail)}"><div class="cell-main">${esc(r.priority_label||"-")}</div><div class="cell-sub">${esc(pDetail)}</div></td><td class="wrap" title="${esc(r.usage||"")}"><div class="cell-main">${esc(r.usage||"暂无额度详情")}</div></td><td class="wrap" title="${esc(err)}"><div class="cell-main">${esc(err||"状态正常")}</div><div class="cell-sub">${esc(r.disabled_reason_label||"")}</div></td></tr>`}).join("")}
+const totalInScope=panel?panelRows.length:(SUM.total||0);
+document.getElementById("footLeft").textContent=panel?`当前面板 ${panel.name}，显示 ${rows.length} / ${totalInScope} 个账号`:`显示 ${rows.length} / ${SUM.total||0} 个账号`;
+syncSectionNavActive()}
 document.getElementById("keyword").addEventListener("input",draw);document.getElementById("statusFilter").addEventListener("change",draw);
-document.getElementById("rowsBody").addEventListener("change",e=>{const n=e.target&&e.target.dataset&&e.target.dataset.key;if(!n)return;e.target.checked?SEL.add(n):SEL.delete(n);draw()});
-document.getElementById("rowsBody").addEventListener("dblclick",e=>{const tr=e.target.closest("tr[data-key]");if(!tr)return;const n=tr.dataset.key;SEL.has(n)?SEL.delete(n):SEL.add(n);draw()});
+document.getElementById("rowsBody").addEventListener("change",e=>{if(ACTIONS_COLLAPSED)return;const n=e.target&&e.target.dataset&&e.target.dataset.key;if(!n)return;e.target.checked?SEL.add(n):SEL.delete(n);draw()});
+document.getElementById("rowsBody").addEventListener("dblclick",e=>{if(ACTIONS_COLLAPSED)return;const tr=e.target.closest("tr[data-key]");if(!tr)return;const n=tr.dataset.key;SEL.has(n)?SEL.delete(n):SEL.add(n);draw()});
 document.getElementById("sectionNav").addEventListener("click",e=>{const btn=e.target.closest("[data-target]");if(!btn)return;scrollToSection(btn.dataset.target||"")});
 document.getElementById("panelTabs").addEventListener("click",async e=>{const btn=e.target.closest("[data-panel-id]");if(!btn||btn.disabled)return;await setActivePanel(btn.dataset.panelId||"")});
 document.getElementById("panelManagerList").addEventListener("click",async e=>{const btn=e.target.closest("[data-panel-action]");if(!btn)return;const action=btn.dataset.panelAction||"";const panelId=btn.dataset.panelId||"";if(action==="switch"){await setActivePanel(panelId);return}if(action==="edit"){openPanelEditor(panelId);return}const cfg=applyCurrentWorkspaceToConfig();const panels=configuredPanels(cfg);const idx=panelIndexById(panelId,cfg);if(idx<0)return;if(action==="duplicate"){const src=panels[idx]||{};const clone={...src,id:`${src.id||panelId}-copy`,name:`${src.name||"面板"} 副本`,enabled:src.enabled!==false};panels.splice(idx+1,0,clone);upsertPanels(panels,clone.id);renderWorkspaceFields();head();draw();await persistConfig("面板已复制");return}if(action==="delete"){if(!window.confirm(`确认删除工作区「${(panels[idx]&&panels[idx].name)||panelId}」？`))return;const removed=panels[idx];panels.splice(idx,1);if(!panels.length){const nextCfg=normalizeConfig(FULL_CONFIG);applyPanelViewToRoot(nextCfg,removed);nextCfg.panels=[];FULL_CONFIG=normalizeConfig(nextCfg);ACTIVE_PANEL_ID="";writePanelsTextarea(FULL_CONFIG)}else{const fallback=panels.find(p=>p.enabled!==false)||panels[0];upsertPanels(panels,(ACTIVE_PANEL_ID===panelId&&fallback)?fallback.id:ACTIVE_PANEL_ID)}renderWorkspaceFields();head();draw();await persistConfig("面板已删除")}});
@@ -5837,6 +6980,7 @@ document.getElementById("btnCheckQuota").onclick=()=>run("check_quota");
 document.getElementById("btnCheckAll").onclick=()=>run("check_all");
 document.getElementById("btnFrontierQuota").onclick=()=>run("frontier_quota_check");
 document.getElementById("btnQuotaRecheckDue").onclick=()=>run("quota_recheck_due");
+document.getElementById("btn401Rescue").onclick=()=>run("rescue_401",false,"立即执行当前面板401救援复查？满7天仍401的账号会先备份再移出。");
 document.getElementById("btnDbSync").onclick=()=>run("db_sync");
 document.getElementById("btnClose").onclick=()=>run("close",true);
 document.getElementById("btnRecover").onclick=()=>run("recover_closed",false);
@@ -5854,6 +6998,8 @@ document.getElementById("btnPanelEditorCancel").onclick=()=>closePanelEditor();
 document.getElementById("btnPanelEditorSave").onclick=async()=>{await savePanelEditor()};
 document.getElementById("panelEditorMask").onclick=e=>{if(e.target.id==="panelEditorMask")closePanelEditor()};
 document.getElementById("btnToggleSettings").onclick=()=>{SETTINGS_COLLAPSED=!SETTINGS_COLLAPSED;renderSettingsVisibility()};
+document.getElementById("btnToggleActions").onclick=()=>{ACTIONS_COLLAPSED=!ACTIONS_COLLAPSED;renderActionsVisibility();head(AUTO_STATE,true);draw()};
+document.getElementById("btnToggleDetails").onclick=()=>{DETAILS_COLLAPSED=!DETAILS_COLLAPSED;renderDetailsVisibility();head(AUTO_STATE,true);draw()};
 document.getElementById("btnSaveConfig").onclick=async()=>{const panel=currentPanel();await persistConfig(()=>buildAutoSettingsMessage((panel&&panel.id)||""))};
 document.getElementById("btnExportCredentialIssue").onclick=async()=>{await export401Review("credential_issue")};
 document.getElementById("btnExportDeactivated").onclick=async()=>{await export401Review("deactivated")};
@@ -5864,6 +7010,8 @@ document.getElementById("btnLoginClear").onclick=()=>{document.getElementById("l
 document.getElementById("btnDoLogin").onclick=async()=>{try{const username=(document.getElementById("loginUser").value||"").trim();const password=document.getElementById("loginPass").value||"";const otpCode=((document.getElementById("loginOtp")||{}).value||"").trim();if(!username||!password){document.getElementById("loginErr").textContent="请输入账号和密码";return}if(AUTH.otp_required&&!otpCode){document.getElementById("loginErr").textContent=`请输入 ${AUTH.otp_digits||6} 位动态码`;return}await j("/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username,password,otp_code:otpCode})});document.getElementById("loginPass").value="";if(document.getElementById("loginOtp"))document.getElementById("loginOtp").value="";await loadAuthState();const d=await j("/api/state");sync(d.state||d)}catch(e){document.getElementById("loginErr").textContent=e.message||"登录失败"}};
 document.getElementById("btnLogout").onclick=async()=>{try{await j("/api/auth/logout",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"})}catch(_){}showLogin("已退出登录")};
 initScenePicker();
+renderActionsVisibility();
+renderDetailsVisibility();
 renderSectionNav();
 window.addEventListener("scroll",syncSectionNavActive,{passive:true});
 window.addEventListener("resize",syncSectionNavActive);
@@ -5890,94 +7038,148 @@ def run_web_mode(host, port, no_browser, ns):
 
     def action(payload):
         payload = payload or {}
-        state.update_conf(payload.get("config") or {})
-        sync_auth_runtime()
         a = str(payload.get("action") or "state").strip().lower()
         names = payload.get("selected_rows")
         if names is None:
             names = payload.get("selected_names")
         panel_id = str(payload.get("active_panel_id") or payload.get("panel_id") or "").strip()
         limit = _i(payload.get("limit"), 100, 1, 5000)
-        if a == "state":
-            return {"ok": True, "message": "ok", "state": state.snapshot()}
-        if a == "refresh":
-            d = state.refresh(panel_id=panel_id or None)
-            return {"ok": True, "message": f"刷新完成: {d.get('loaded', 0)} 条", "state": state.snapshot(), "data": d}
-        if a == "db_sync":
-            d = state.refresh(panel_id=panel_id or None)
-            snapshot = state.snapshot()
-            db_data = snapshot.get("credential_db") or {}
-            target_summary = db_data.get("global") or {}
-            if panel_id:
-                target_summary = (db_data.get("panels") or {}).get(panel_id) or target_summary
-            msg = (
-                f"状态库同步完成: loaded={d.get('loaded', 0)} "
-                f"present={target_summary.get('present_remote', 0)} "
-                f"401={target_summary.get('invalid_401', 0)} "
-                f"quota={target_summary.get('quota_exhausted', 0)}"
-            )
-            return {"ok": True, "message": msg, "state": snapshot, "data": {"loaded": d.get("loaded", 0), "credential_db": db_data}}
-        if a == "check_401":
-            d = state.check401(names, panel_id=panel_id or None)
-            return {"ok": True, "message": f"401检测完成: 检测={d.get('checked', 0)} 无效={d.get('invalid_401', 0)}", "state": state.snapshot(), "data": d}
-        if a == "check_quota":
-            d = state.check_quota(names, panel_id=panel_id or None)
-            return {"ok": True, "message": d.get("message") or QUOTA_CHECKS_DISABLED_MESSAGE, "state": state.snapshot(), "data": d}
-        if a == "check_all":
-            d = state.check_all(names, panel_id=panel_id or None)
-            if d.get("quota_disabled"):
-                msg = f"联合检测已切换为401-only: 检测={d.get('checked', 0)} 401={d.get('invalid_401', 0)}"
-            else:
-                msg = f"联合检测完成: 检测={d.get('checked', 0)} 401={d.get('invalid_401', 0)} 额度={d.get('invalid_quota', 0)}"
-            return {"ok": True, "message": msg, "state": state.snapshot(), "data": d}
-        if a == "frontier_quota_check":
-            d = state.frontier_quota_check(limit=limit, panel_id=panel_id or None)
-            msg = f"前沿额度检测完成: 检测={d.get('checked', 0)} 耗尽={d.get('invalid_quota', 0)} priority更新={d.get('priority_updated', 0)}"
-            return {"ok": True, "message": msg, "state": state.snapshot(), "data": d}
-        if a == "quota_recheck_due":
-            d = state.quota_recheck_due(limit=limit, panel_id=panel_id or None)
-            msg = f"到点恢复检查完成: 检测={d.get('checked', 0)} 恢复={d.get('recovered', 0)} 仍耗尽={d.get('still_quota', 0)} priority更新={d.get('priority_updated', 0)}"
-            return {"ok": True, "message": msg, "state": state.snapshot(), "data": d}
-        if a == "manual_patrol":
-            d = state.manual_patrol_once(panel_id=panel_id or None)
-            return {
-                "ok": True,
-                "message": (
-                    f"手动大巡检完成: 面板={d.get('panels', 0)} 检测={d.get('checked', 0)} "
-                    f"401={d.get('invalid_401', 0)} "
-                    f"处理401={d.get('handled_401', 0)} "
-                    f"额度={d.get('invalid_quota', 0)} "
-                    f"处理额度={d.get('handled_quota', 0)} "
-                    f"priority重写={d.get('priority_sync_ok', 0)}"
-                    + (f" 异常面板={d.get('error_count', 0)}" if int(d.get("error_count") or 0) > 0 else "")
-                ),
-                "state": state.snapshot(),
-                "data": d,
-            }
-        if a == "close":
-            d = state.close(names, track_progress=True, panel_id=panel_id or None)
-            return {"ok": True, "message": f"关闭完成: 成功={d.get('success', 0)} 失败={d.get('failed', 0)}", "state": state.snapshot(), "data": d}
-        if a == "recover_closed":
-            d = state.recover_closed_accounts(names, panel_id=panel_id or None)
-            return {"ok": True, "message": f"恢复已关闭完成: 开启={d.get('enabled', 0)} 转备用={d.get('to_standby', 0)}", "state": state.snapshot(), "data": d}
-        if a == "add_standby":
-            d = state.add_standby(names, panel_id=panel_id or None)
-            return {"ok": True, "message": f"已加入备用池: {d.get('added', 0)}", "state": state.snapshot(), "data": d}
-        if a == "remove_standby":
-            d = state.promote_standby(names, panel_id=panel_id or None)
-            return {"ok": True, "message": f"备用转活跃完成: 开启={d.get('enabled', 0)} 401={d.get('moved_401', 0)} 已关闭={d.get('moved_closed', 0)}", "state": state.snapshot(), "data": d}
-        if a == "delete":
-            d = state.delete(names, panel_id=panel_id or None)
-            return {"ok": True, "message": f"删除完成: 成功={d.get('success', 0)} 失败={d.get('failed', 0)}", "state": state.snapshot(), "data": d}
-        if a == "auto_start":
-            d = state.auto_start()
-            return {"ok": True, "message": "自动调度已启动" if d.get("started") else "自动调度已在运行", "state": state.snapshot(), "data": d}
-        if a == "auto_stop":
-            d = state.auto_stop_now()
-            return {"ok": True, "message": "自动调度已停止", "state": state.snapshot(), "data": d}
-        if a == "auto_status":
-            return {"ok": True, "message": "ok", "state": state.snapshot()}
-        raise RuntimeError(f"unsupported action: {a}")
+        gated_actions = {
+            "refresh",
+            "db_sync",
+            "check_401",
+            "check_quota",
+            "check_all",
+            "frontier_quota_check",
+            "quota_recheck_due",
+            "rescue_401",
+            "manual_patrol",
+            "close",
+            "recover_closed",
+            "add_standby",
+            "remove_standby",
+            "delete",
+            "auto_start",
+        }
+        acquired = False
+        panel_name = ""
+        if panel_id:
+            with state.lock:
+                panel_name = str((state.panel_defs.get(panel_id) or {}).get("name") or panel_id).strip()
+        if a in gated_actions:
+            acquired = state._run_gate_claim(a, source="manual", panel_id=panel_id, panel_name=panel_name, wait=False)
+            if not acquired:
+                raise OperationBusyError(state._run_gate_busy_message())
+        try:
+            state.update_conf(payload.get("config") or {})
+            sync_auth_runtime()
+            if a == "state":
+                return {"ok": True, "message": "ok", "state": state.snapshot()}
+            if a == "refresh":
+                d = state.refresh(panel_id=panel_id or None)
+                return {"ok": True, "message": f"刷新完成: {d.get('loaded', 0)} 条", "state": state.snapshot(), "data": d}
+            if a == "db_sync":
+                d = state.refresh(panel_id=panel_id or None)
+                snapshot = state.snapshot()
+                db_data = snapshot.get("credential_db") or {}
+                target_summary = db_data.get("global") or {}
+                if panel_id:
+                    target_summary = (db_data.get("panels") or {}).get(panel_id) or target_summary
+                msg = (
+                    f"状态库同步完成: loaded={d.get('loaded', 0)} "
+                    f"present={target_summary.get('present_remote', 0)} "
+                    f"401={target_summary.get('invalid_401', 0)} "
+                    f"quota={target_summary.get('quota_exhausted', 0)}"
+                )
+                return {"ok": True, "message": msg, "state": snapshot, "data": {"loaded": d.get("loaded", 0), "credential_db": db_data}}
+            if a == "check_401":
+                d = state.check401(names, panel_id=panel_id or None)
+                return {"ok": True, "message": f"401检测完成: 检测={d.get('checked', 0)} 无效={d.get('invalid_401', 0)}", "state": state.snapshot(), "data": d}
+            if a == "check_quota":
+                d = state.check_quota(names, panel_id=panel_id or None)
+                return {"ok": True, "message": d.get("message") or QUOTA_CHECKS_DISABLED_MESSAGE, "state": state.snapshot(), "data": d}
+            if a == "check_all":
+                d = state.check_all(names, panel_id=panel_id or None)
+                if d.get("quota_disabled"):
+                    msg = f"联合检测已切换为401-only: 检测={d.get('checked', 0)} 401={d.get('invalid_401', 0)}"
+                else:
+                    msg = f"联合检测完成: 检测={d.get('checked', 0)} 401={d.get('invalid_401', 0)} 额度={d.get('invalid_quota', 0)}"
+                return {"ok": True, "message": msg, "state": state.snapshot(), "data": d}
+            if a == "frontier_quota_check":
+                d = state.frontier_quota_check(limit=limit, panel_id=panel_id or None)
+                quota_mode = str(d.get("quota_action") or "mark")
+                if quota_mode == "close":
+                    quota_tail = f"关闭={d.get('quota_closed', 0)}"
+                elif quota_mode == "delete":
+                    quota_tail = f"删除={d.get('quota_deleted', 0)}"
+                    if int(d.get("priority_updated") or 0) > 0:
+                        quota_tail += f" 标记={d.get('priority_updated', 0)}"
+                elif quota_mode == "mixed":
+                    quota_tail = (
+                        f"关闭={d.get('quota_closed', 0)} 删除={d.get('quota_deleted', 0)} "
+                        f"标记={d.get('priority_updated', 0)}"
+                    )
+                else:
+                    quota_tail = f"priority更新={d.get('priority_updated', 0)}"
+                msg = f"前沿额度检测完成: 检测={d.get('checked', 0)} 耗尽={d.get('invalid_quota', 0)} {quota_tail}"
+                return {"ok": True, "message": msg, "state": state.snapshot(), "data": d}
+            if a == "quota_recheck_due":
+                d = state.quota_recheck_due(limit=limit, panel_id=panel_id or None)
+                msg = f"到点恢复检查完成: 检测={d.get('checked', 0)} 恢复={d.get('recovered', 0)} 仍耗尽={d.get('still_quota', 0)} priority更新={d.get('priority_updated', 0)}"
+                return {"ok": True, "message": msg, "state": state.snapshot(), "data": d}
+            if a == "rescue_401":
+                rescue_limit = None if payload.get("limit") in (None, "", 0) else limit
+                d = state.rescue_401_queue(force=_b(payload.get("force")), limit=rescue_limit, panel_id=panel_id or None)
+                msg = (
+                    f"401救援完成: 复查={d.get('checked', 0)} 恢复={d.get('recovered', 0)} "
+                    f"归档={d.get('archived', 0)} 暂留={d.get('retry_later', 0)}"
+                )
+                if int(d.get("error_count") or 0) > 0:
+                    msg += f" 异常面板={d.get('error_count', 0)}"
+                return {"ok": True, "message": msg, "state": state.snapshot(), "data": d}
+            if a == "manual_patrol":
+                d = state.manual_patrol_once(panel_id=panel_id or None)
+                return {
+                    "ok": True,
+                    "message": (
+                        f"手动大巡检完成: 面板={d.get('panels', 0)} 检测={d.get('checked', 0)} "
+                        f"401={d.get('invalid_401', 0)} "
+                        f"处理401={d.get('handled_401', 0)} "
+                        f"额度={d.get('invalid_quota', 0)} "
+                        f"处理额度={d.get('handled_quota', 0)} "
+                        f"priority重写={d.get('priority_sync_ok', 0)}"
+                        + (f" 异常面板={d.get('error_count', 0)}" if int(d.get("error_count") or 0) > 0 else "")
+                    ),
+                    "state": state.snapshot(),
+                    "data": d,
+                }
+            if a == "close":
+                d = state.close(names, track_progress=True, panel_id=panel_id or None)
+                return {"ok": True, "message": f"关闭完成: 成功={d.get('success', 0)} 失败={d.get('failed', 0)}", "state": state.snapshot(), "data": d}
+            if a == "recover_closed":
+                d = state.recover_closed_accounts(names, panel_id=panel_id or None)
+                return {"ok": True, "message": f"恢复已关闭完成: 开启={d.get('enabled', 0)} 转备用={d.get('to_standby', 0)}", "state": state.snapshot(), "data": d}
+            if a == "add_standby":
+                d = state.add_standby(names, panel_id=panel_id or None)
+                return {"ok": True, "message": f"已加入备用池: {d.get('added', 0)}", "state": state.snapshot(), "data": d}
+            if a == "remove_standby":
+                d = state.promote_standby(names, panel_id=panel_id or None)
+                return {"ok": True, "message": f"备用转活跃完成: 开启={d.get('enabled', 0)} 401={d.get('moved_401', 0)} 已关闭={d.get('moved_closed', 0)}", "state": state.snapshot(), "data": d}
+            if a == "delete":
+                d = state.delete(names, panel_id=panel_id or None)
+                return {"ok": True, "message": f"删除完成: 成功={d.get('success', 0)} 失败={d.get('failed', 0)}", "state": state.snapshot(), "data": d}
+            if a == "auto_start":
+                d = state.auto_start()
+                return {"ok": True, "message": "自动调度已启动" if d.get("started") else "自动调度已在运行", "state": state.snapshot(), "data": d}
+            if a == "auto_stop":
+                d = state.auto_stop_now()
+                return {"ok": True, "message": "自动调度已停止", "state": state.snapshot(), "data": d}
+            if a == "auto_status":
+                return {"ok": True, "message": "ok", "state": state.snapshot()}
+            raise RuntimeError(f"unsupported action: {a}")
+        finally:
+            if acquired:
+                state._run_gate_release()
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code, payload, ct="application/json; charset=utf-8", extra_headers=None):
@@ -5991,6 +7193,22 @@ def run_web_mode(host, port, no_browser, ns):
                 data = b""
             extra_headers = list(extra_headers or [])
             existing = {str(k).lower() for k, _ in extra_headers}
+            compressible = (
+                len(data) >= 1024
+                and "content-encoding" not in existing
+                and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+                and (
+                    str(ct or "").startswith("text/")
+                    or "json" in str(ct or "")
+                    or "javascript" in str(ct or "")
+                    or "css" in str(ct or "")
+                )
+            )
+            if compressible:
+                data = gzip.compress(data, compresslevel=5)
+                extra_headers.append(("Content-Encoding", "gzip"))
+                extra_headers.append(("Vary", "Accept-Encoding"))
+                existing.update({"content-encoding", "vary"})
             self.send_response(code)
             self.send_header("Content-Type", ct)
             if "cache-control" not in existing:
@@ -6084,6 +7302,8 @@ def run_web_mode(host, port, no_browser, ns):
                 self._send(401, {"ok": False, "error": "unauthorized"}); return
             try:
                 self._send(200, action(self._read_json()))
+            except OperationBusyError as e:
+                self._send(409, {"ok": False, "error": str(e)})
             except Exception as e:
                 self._send(500, {"ok": False, "error": str(e)})
 

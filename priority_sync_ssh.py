@@ -37,6 +37,7 @@ SSH_OPTS = [
 PANEL_SERVER_MAP = {
     "panel-a": {"server": "cli-vip", "remote_auth_dir": "/opt/cliproxy/auth-dir"},
     "panel-b": {"server": "cli-basic", "remote_auth_dir": "/root/CLIProxyAPI/auths"},
+    "panel-c": {"server": "cli-cpa-3", "remote_auth_dir": "/opt/cliproxy/auth-dir"},
 }
 
 

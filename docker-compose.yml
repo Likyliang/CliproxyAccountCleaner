@@ -17,4 +17,4 @@ services:
       - /home/lianghao/服务器信息.txt:/data/server-info.txt:ro
       - /home/lianghao/.ssh/known_hosts:/data/known_hosts:ro
     restart: unless-stopped
-    command: ["python", "CliproxyAccountCleaner.py", "--host", "0.0.0.0", "--port", "8765", "--no-browser"]
+    command: ["python", "CliproxyAccountCleaner.py", "--host", "172.21.0.1", "--port", "8765", "--no-browser"]
