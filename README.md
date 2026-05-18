@@ -35,6 +35,7 @@
 - 活跃数不足时优先从备用池补齐，可选继续扫描已关闭账号
 - 健康凭证按优先级自适应分桶轮询，避免同一凭证被 CPA 反复命中
 - 待发现凭证可安全进入健康分桶分担流量，同时保留“发现层”统计
+- 已入桶但仍无 `reset_at` 的待发现凭证会逐日降温后移，并可在 Web 中单独筛选
 
 ### 运行与部署
 
@@ -196,6 +197,9 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `priority_discovery_injection_enabled`
 - `priority_discovery_injection_min_per_bucket`
 - `priority_discovery_injection_max_per_bucket`
+- `priority_discovery_cooldown_enabled`
+- `priority_discovery_cooldown_after_hours`
+- `priority_discovery_cooldown_max_days`
 
 示例：
 
@@ -247,7 +251,10 @@ CLI 版适合服务器或 SSH 环境，支持：
   "priority_rotation_target_buckets": 7,
   "priority_discovery_injection_enabled": true,
   "priority_discovery_injection_min_per_bucket": 50,
-  "priority_discovery_injection_max_per_bucket": 100
+  "priority_discovery_injection_max_per_bucket": 100,
+  "priority_discovery_cooldown_enabled": true,
+  "priority_discovery_cooldown_after_hours": 24,
+  "priority_discovery_cooldown_max_days": 6
 }
 ```
 
@@ -277,6 +284,8 @@ CLI 版适合服务器或 SSH 环境，支持：
 - 排序后按数量分桶，每个精确 `priority` 默认约 50～100 个凭证。
 - 健康总量较小时自动收缩桶数量；总量较大时允许超过 7 桶，但仍尽量保证每桶不超过 100 个。
 - 待发现凭证会直接参与健康分桶，但仍保留原始 `priority_group=reset_at_missing`，Web 统计中会显示为“发现-D0 / 发现-D1 …”，便于后续识别与恢复。
+- 待发现凭证第一次进入 D 桶时会记录入桶时间；如果之后仍没有拿到 `reset_at`，默认每 24 小时后移一档（例如 D0 -> D1 -> D2 …，最多 6 天），避免它长期停留在前排被反复命中。
+- Web 账号列表的“状态筛选”提供“发现入轮询”和“发现冷却/后移”，用于快速查看已经参与轮询、以及已经触发逐日降温的待发现凭证。
 
 默认配置：
 
@@ -289,7 +298,10 @@ CLI 版适合服务器或 SSH 环境，支持：
   "priority_discovery_injection_enabled": true,
   "priority_discovery_injection_min_per_bucket": 50,
   "priority_discovery_injection_max_per_bucket": 100,
-  "priority_discovery_injection_slots_per_bucket": 1
+  "priority_discovery_injection_slots_per_bucket": 1,
+  "priority_discovery_cooldown_enabled": true,
+  "priority_discovery_cooldown_after_hours": 24,
+  "priority_discovery_cooldown_max_days": 6
 }
 ```
 
@@ -300,6 +312,9 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `priority_rotation_bucket_max_size`：希望每个轮询桶最多承载多少健康凭证，默认 `100`。
 - `priority_rotation_target_buckets`：健康总量合适时优先切成多少个前置桶，默认 `7`，对应 D0～D6。
 - `priority_discovery_injection_*`：兼容旧的发现层注入参数；当自适应分桶开启时，健康待发现凭证已经直接参与分桶，这组参数主要作为关闭自适应分桶后的 fallback。
+- `priority_discovery_cooldown_enabled`：启用待发现凭证逐日降温，默认开启。
+- `priority_discovery_cooldown_after_hours`：待发现凭证入 D 桶后仍无 `reset_at`，每隔多少小时后移一档，默认 `24`。
+- `priority_discovery_cooldown_max_days`：最多后移多少档，默认 `6`，对应从 D0 逐日退到 D6。
 
 同步方式：
 

@@ -268,6 +268,10 @@ DEFAULT_PRIORITY_DISCOVERY_INJECTION_MIN_PER_BUCKET = 50
 DEFAULT_PRIORITY_DISCOVERY_INJECTION_MAX_PER_BUCKET = 100
 DEFAULT_PRIORITY_DISCOVERY_INJECTION_SLOTS_PER_BUCKET = 1
 DEFAULT_PRIORITY_DISCOVERY_INJECTION_ROTATION_DAYS = 21
+# 待发现账号进 D 桶后如果仍长期没有 reset_at，逐日后移，避免一直留在前排被 CPA 反复打。
+DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_ENABLED = True
+DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_AFTER_HOURS = 24
+DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_MAX_DAYS = len(PRIORITY_DAY_BUCKETS) - 1
 
 
 def _now_ts():
@@ -523,6 +527,28 @@ def _priority_adaptive_rotation_config(conf):
     }
 
 
+def _priority_discovery_cooldown_config(conf):
+    conf = conf or {}
+    return {
+        "enabled": _b(conf.get(
+            "priority_discovery_cooldown_enabled",
+            conf.get("discovery_cooldown_enabled", conf.get("enabled", DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_ENABLED)),
+        )),
+        "after_hours": _i(
+            conf.get("priority_discovery_cooldown_after_hours", conf.get("discovery_cooldown_after_hours", conf.get("after_hours"))),
+            DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_AFTER_HOURS,
+            1,
+            24 * 30,
+        ),
+        "max_days": _i(
+            conf.get("priority_discovery_cooldown_max_days", conf.get("discovery_cooldown_max_days", conf.get("max_days"))),
+            DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_MAX_DAYS,
+            0,
+            365,
+        ),
+    }
+
+
 def _priority_rotation_bucket_size(total, conf):
     total = _i(total, 0, 0, 10 ** 9)
     if total <= 0:
@@ -584,6 +610,52 @@ def _priority_rotation_sort_key(item):
     )
 
 
+def _priority_discovery_cooldown_anchor(item, now_ts=None):
+    now_ts = _i(now_ts or _now_ts(), _now_ts(), 0, 10 ** 10)
+    stored = _i(item.get("discovery_injected_at"), 0, 0, 10 ** 10)
+    if stored > 0:
+        return min(stored, now_ts)
+    # 兼容升级前已经在“发现-D桶”的凭证：用上次 priority 写入/状态更新时间作为入桶锚点。
+    # 新进入分桶的凭证没有 previous_discovery_bucket，会从当前时刻开始计冷却。
+    previous_bucket = str(item.get("previous_discovery_bucket") or "").strip()
+    if previous_bucket in PRIORITY_DAY_BUCKETS:
+        for key in ("last_priority_applied_at", "updated_at", "last_seen_at", "first_seen_at"):
+            ts = _i(item.get(key), 0, 0, 10 ** 10)
+            if ts > 0:
+                return min(ts, now_ts)
+    return now_ts
+
+
+def _priority_discovery_cooldown_days(item, conf, now_ts=None):
+    cfg = _priority_discovery_cooldown_config(conf)
+    if not cfg["enabled"]:
+        return 0
+    now_ts = _i(now_ts or _now_ts(), _now_ts(), 0, 10 ** 10)
+    anchor = _priority_discovery_cooldown_anchor(item, now_ts=now_ts)
+    age_seconds = max(0, now_ts - anchor)
+    after_seconds = max(1, int(cfg["after_hours"]) * 3600)
+    days = age_seconds // after_seconds
+    return max(0, min(int(cfg["max_days"]), int(days)))
+
+
+def _priority_discovery_cooldown_index(item, base_bucket_index, bucket_count, conf, now_ts=None):
+    """Return the bucket index after daily discovery cooldown and annotate item."""
+    now_ts = _i(now_ts or _now_ts(), _now_ts(), 0, 10 ** 10)
+    base_idx = _i(base_bucket_index, 0, 0, 10 ** 9)
+    anchor = _priority_discovery_cooldown_anchor(item, now_ts=now_ts)
+    item["discovery_injected_at"] = int(anchor)
+    days = _priority_discovery_cooldown_days({**item, "discovery_injected_at": anchor}, conf, now_ts=now_ts)
+    # 即使健康总量很小只切 1 个数量桶，也允许待发现账号按 D0->D6 逐日后移；
+    # 健康总量很大时则最多后移到当前数量分桶的末端。
+    max_index = max(_i(bucket_count, 1, 1, 10 ** 9) - 1, len(PRIORITY_DAY_BUCKETS) - 1)
+    target_idx = min(max_index, base_idx + int(days))
+    target_bucket = _priority_rotation_group_for_index(target_idx)
+    item["discovery_cooldown_days"] = int(days)
+    item["discovery_cooldown_bucket"] = target_bucket if days > 0 else ""
+    item["discovery_cooldown_applied"] = bool(days > 0 and target_idx > base_idx)
+    return target_idx
+
+
 def _apply_priority_adaptive_rotation(records, conf):
     """Coalesce healthy credentials into size-based priority buckets.
 
@@ -610,20 +682,37 @@ def _apply_priority_adaptive_rotation(records, conf):
     if total <= 0 or bucket_size <= 0 or bucket_count <= 0:
         return {"enabled": True, "bucket_size": 0, "bucket_count": 0, "healthy_known": total}
 
+    now_ts = _now_ts()
     healthy.sort(key=_priority_rotation_sort_key)
     for index, item in enumerate(healthy):
         bucket_index = min(bucket_count - 1, (index * bucket_count) // total)
-        group = _priority_rotation_group_for_index(bucket_index)
         raw_group = str(item.get("priority_group") or "").strip()
+        if raw_group == "reset_at_missing":
+            bucket_index = _priority_discovery_cooldown_index(item, bucket_index, bucket_count, conf, now_ts=now_ts)
+        group = _priority_rotation_group_for_index(bucket_index)
         if raw_group == "reset_at_missing":
             item["discovery_injected"] = True
             item["discovery_bucket"] = group
             item["discovery_slot"] = 0
         else:
             item["priority_group"] = group
+            item["discovery_injected_at"] = 0
+            item["discovery_cooldown_days"] = 0
+            item["discovery_cooldown_bucket"] = ""
+            item["discovery_cooldown_applied"] = False
         item["priority_desired"] = _priority_rotation_priority_for_index(bucket_index)
         item["priority_rotation_bucket_index"] = bucket_index
         item["priority_rotation_bucket_size"] = bucket_size
+
+    for item in records:
+        if not (
+            str(item.get("priority_group") or "").strip() == "reset_at_missing"
+            and bool(item.get("discovery_injected"))
+        ):
+            item["discovery_injected_at"] = 0
+            item["discovery_cooldown_days"] = 0
+            item["discovery_cooldown_bucket"] = ""
+            item["discovery_cooldown_applied"] = False
 
     return {
         "enabled": True,
@@ -699,7 +788,14 @@ def _apply_priority_discovery_injection(records, conf, panel_id):
     - Never touches 401/quota/disabled/standby records.
     """
     cfg = _priority_discovery_injection_config(conf)
-    if not cfg["enabled"] or cfg["max_per_bucket"] <= 0 or not records:
+    if not records:
+        return {"enabled": bool(cfg["enabled"]), "injected": 0, "by_bucket": {}}
+    if not cfg["enabled"] or cfg["max_per_bucket"] <= 0:
+        for item in records:
+            item["discovery_injected_at"] = 0
+            item["discovery_cooldown_days"] = 0
+            item["discovery_cooldown_bucket"] = ""
+            item["discovery_cooldown_applied"] = False
         return {"enabled": bool(cfg["enabled"]), "injected": 0, "by_bucket": {}}
 
     known_counts = {bucket: 0 for bucket in PRIORITY_DAY_BUCKETS}
@@ -720,6 +816,11 @@ def _apply_priority_discovery_injection(records, conf, panel_id):
     injected = 0
     by_bucket = {bucket: 0 for bucket in PRIORITY_DAY_BUCKETS}
     if not candidates:
+        for item in records:
+            item["discovery_injected_at"] = 0
+            item["discovery_cooldown_days"] = 0
+            item["discovery_cooldown_bucket"] = ""
+            item["discovery_cooldown_applied"] = False
         return {"enabled": True, "injected": 0, "by_bucket": by_bucket}
 
     ratio_cap = (known_total * int(cfg["ratio_percent"]) + 99) // 100 if known_total > 0 else 0
@@ -733,6 +834,11 @@ def _apply_priority_discovery_injection(records, conf, panel_id):
     if cap < len(candidates) and cap > peer_bucket_size and peer_bucket_size > 0:
         cap = max(peer_bucket_size, (cap // peer_bucket_size) * peer_bucket_size)
     if cap <= 0:
+        for item in records:
+            item["discovery_injected_at"] = 0
+            item["discovery_cooldown_days"] = 0
+            item["discovery_cooldown_bucket"] = ""
+            item["discovery_cooldown_applied"] = False
         return {"enabled": True, "injected": 0, "by_bucket": by_bucket}
 
     candidates.sort(
@@ -745,10 +851,12 @@ def _apply_priority_discovery_injection(records, conf, panel_id):
 
     known_bucket_count = (known_total + peer_bucket_size - 1) // peer_bucket_size if known_total > 0 else 0
     slots = int(cfg["slots_per_bucket"])
+    now_ts = _now_ts()
     for index, item in enumerate(candidates[:cap]):
         discovery_block = index // max(1, peer_bucket_size)
         # 优先贴到当前/下一批健康桶尾部，让待发现账号真实参与轮询，同时不单独形成 1~5 个小优先级。
         target_index = discovery_block if known_bucket_count <= 0 else min(discovery_block, max(0, known_bucket_count - 1))
+        target_index = _priority_discovery_cooldown_index(item, target_index, max(known_bucket_count, 1), conf, now_ts=now_ts)
         bucket = _priority_rotation_group_for_index(target_index)
         slot = 0 if slots <= 1 else (int(item.get("_discovery_hash") or 0) % slots)
         item["priority_desired"] = _priority_discovery_slot_priority(bucket, slot, slots)
@@ -757,6 +865,15 @@ def _apply_priority_discovery_injection(records, conf, panel_id):
         item["discovery_slot"] = int(slot)
         injected += 1
         by_bucket[bucket] = int(by_bucket.get(bucket) or 0) + 1
+    for item in records:
+        if not (
+            str(item.get("priority_group") or "").strip() == "reset_at_missing"
+            and bool(item.get("discovery_injected"))
+        ):
+            item["discovery_injected_at"] = 0
+            item["discovery_cooldown_days"] = 0
+            item["discovery_cooldown_bucket"] = ""
+            item["discovery_cooldown_applied"] = False
     return {"enabled": True, "injected": injected, "by_bucket": by_bucket}
 
 
@@ -2065,6 +2182,16 @@ class PanelState:
                     "priority_desired": desired_priority,
                     "priority_group": priority_group,
                     "last_priority_applied_at": 0,
+                    "discovery_injected_at": (
+                        _i(entry.get("discovery_injected_at"), created_at, 0, 10 ** 10)
+                        if _priority_injected_bucket_from_value(priority_group, desired_priority)
+                        else 0
+                    ),
+                    "discovery_cooldown_days": (
+                        _i(entry.get("discovery_cooldown_days"), 0, 0, 365)
+                        if _priority_injected_bucket_from_value(priority_group, desired_priority)
+                        else 0
+                    ),
                 }
             )
         if state_records:
@@ -2091,6 +2218,8 @@ class PanelState:
                 account = str(row.get("account") or "").strip()
                 db_row = db_map.get(name) or {}
                 existing_group = str(db_row.get("priority_group") or "").strip()
+                existing_desired = db_row.get("priority_desired")
+                previous_discovery_bucket = _priority_injected_bucket_from_value(existing_group, existing_desired)
                 primary_reset_at = _i(row.get("primary_reset_at"), 0, 0, 10 ** 10)
                 if primary_reset_at <= 0:
                     primary_reset_at = _i(db_row.get("primary_reset_at"), 0, 0, 10 ** 10)
@@ -2142,8 +2271,7 @@ class PanelState:
                     window_minutes=priority_reset_window_minutes,
                 )
                 if selected and priority_group == "reset_at_missing":
-                    existing_desired = db_row.get("priority_desired")
-                    if _priority_injected_bucket_from_value(existing_group, existing_desired):
+                    if previous_discovery_bucket:
                         priority_desired = existing_desired
                 records.append(
                     {
@@ -2166,6 +2294,17 @@ class PanelState:
                         "first_seen_at": db_row.get("first_seen_at"),
                         "last_seen_at": db_row.get("last_seen_at"),
                         "updated_at": db_row.get("updated_at") or db_row.get("last_state_sync_at"),
+                        "previous_discovery_bucket": previous_discovery_bucket,
+                        "discovery_injected_at": (
+                            _i(db_row.get("discovery_injected_at"), 0, 0, 10 ** 10)
+                            if priority_group == "reset_at_missing" and previous_discovery_bucket
+                            else 0
+                        ),
+                        "discovery_cooldown_days": (
+                            _i(db_row.get("discovery_cooldown_days"), 0, 0, 365)
+                            if priority_group == "reset_at_missing" and previous_discovery_bucket
+                            else 0
+                        ),
                         "discovery_injection_eligible": (
                             priority_group == "reset_at_missing"
                             and not bool(row.get("disabled"))
@@ -2192,6 +2331,12 @@ class PanelState:
             desired = item.get("priority_desired")
             injected_bucket = _priority_injected_bucket_from_value(raw_group, desired)
             effective_group = injected_bucket or raw_group
+            cooldown_item = {**item, "previous_discovery_bucket": injected_bucket}
+            discovery_injected_at = _priority_discovery_cooldown_anchor(cooldown_item) if injected_bucket else 0
+            discovery_cooldown_days = _priority_discovery_cooldown_days(
+                {**cooldown_item, "discovery_injected_at": discovery_injected_at},
+                self.conf,
+            ) if injected_bucket else 0
             out[name] = {
                 "priority_group": effective_group,
                 "priority_raw_group": raw_group,
@@ -2202,6 +2347,11 @@ class PanelState:
                 "db_reset_at": _i(item.get("reset_at"), 0, 0, 10 ** 10),
                 "reset_at_missing_injected": bool(injected_bucket),
                 "discovery_bucket": injected_bucket,
+                "discovery_injected_at": discovery_injected_at,
+                "discovery_cooldown_days": int(discovery_cooldown_days),
+                "discovery_cooldown_bucket": injected_bucket if discovery_cooldown_days > 0 else "",
+                "discovery_cooldown_applied": bool(discovery_cooldown_days > 0),
+                "last_priority_applied_at": _i(item.get("last_priority_applied_at"), 0, 0, 10 ** 10),
             }
         return out
 
@@ -2656,6 +2806,8 @@ class PanelState:
                         "priority_desired": (state_map.get(name) or {}).get("priority_desired"),
                         "priority_group": (state_map.get(name) or {}).get("priority_group"),
                         "last_priority_applied_at": applied_at,
+                        "discovery_injected_at": (state_map.get(name) or {}).get("discovery_injected_at") or 0,
+                        "discovery_cooldown_days": (state_map.get(name) or {}).get("discovery_cooldown_days") or 0,
                     }
                     for name in ok_names
                 ],
@@ -4577,6 +4729,11 @@ class PanelState:
                               "priority_current": priority.get("priority_current"),
                               "reset_at_missing_injected": bool(priority.get("reset_at_missing_injected")),
                               "discovery_bucket": str(priority.get("discovery_bucket") or ""),
+                              "discovery_injected_at": priority.get("discovery_injected_at"),
+                              "discovery_cooldown_days": priority.get("discovery_cooldown_days"),
+                              "discovery_cooldown_bucket": str(priority.get("discovery_cooldown_bucket") or ""),
+                              "discovery_cooldown_applied": bool(priority.get("discovery_cooldown_applied")),
+                              "last_priority_applied_at": priority.get("last_priority_applied_at"),
                               "quota_exhausted_tracked": bool(priority.get("quota_exhausted_tracked")),
                               "db_reset_at": priority.get("db_reset_at")})
         else:
@@ -4622,6 +4779,11 @@ class PanelState:
                     "priority_current": priority.get("priority_current"),
                     "reset_at_missing_injected": bool(priority.get("reset_at_missing_injected")),
                     "discovery_bucket": str(priority.get("discovery_bucket") or ""),
+                    "discovery_injected_at": priority.get("discovery_injected_at"),
+                    "discovery_cooldown_days": priority.get("discovery_cooldown_days"),
+                    "discovery_cooldown_bucket": str(priority.get("discovery_cooldown_bucket") or ""),
+                    "discovery_cooldown_applied": bool(priority.get("discovery_cooldown_applied")),
+                    "last_priority_applied_at": priority.get("last_priority_applied_at"),
                     "quota_exhausted_tracked": bool(item.get("quota_exhausted")),
                     "db_reset_at": item.get("reset_at"),
                 })
@@ -6007,6 +6169,12 @@ class WebState:
             cleaned["priority_discovery_injection_slots_per_bucket"] = _i(cleaned.get("priority_discovery_injection_slots_per_bucket"), DEFAULT_PRIORITY_DISCOVERY_INJECTION_SLOTS_PER_BUCKET, 1, 16)
         if "priority_discovery_injection_rotation_days" in cleaned:
             cleaned["priority_discovery_injection_rotation_days"] = _i(cleaned.get("priority_discovery_injection_rotation_days"), DEFAULT_PRIORITY_DISCOVERY_INJECTION_ROTATION_DAYS, 1, 365)
+        if "priority_discovery_cooldown_enabled" in cleaned:
+            cleaned["priority_discovery_cooldown_enabled"] = _b(cleaned.get("priority_discovery_cooldown_enabled"))
+        if "priority_discovery_cooldown_after_hours" in cleaned:
+            cleaned["priority_discovery_cooldown_after_hours"] = _i(cleaned.get("priority_discovery_cooldown_after_hours"), DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_AFTER_HOURS, 1, 24 * 30)
+        if "priority_discovery_cooldown_max_days" in cleaned:
+            cleaned["priority_discovery_cooldown_max_days"] = _i(cleaned.get("priority_discovery_cooldown_max_days"), DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_MAX_DAYS, 0, 365)
         if "auto_401_action" in cleaned:
             a401 = str(cleaned.get("auto_401_action") or "").strip().lower()
             cleaned["auto_action_401"] = "停用" if a401 in ("close", "disable", "停用", "关闭") else ("仅标记" if a401 in ("mark", "only_mark", "仅标记") else "删除")
@@ -6088,6 +6256,9 @@ class WebState:
         self.conf["priority_discovery_injection_max_per_bucket"] = _i(self.conf.get("priority_discovery_injection_max_per_bucket"), DEFAULT_PRIORITY_DISCOVERY_INJECTION_MAX_PER_BUCKET, 0, 1000)
         self.conf["priority_discovery_injection_slots_per_bucket"] = _i(self.conf.get("priority_discovery_injection_slots_per_bucket"), DEFAULT_PRIORITY_DISCOVERY_INJECTION_SLOTS_PER_BUCKET, 1, 16)
         self.conf["priority_discovery_injection_rotation_days"] = _i(self.conf.get("priority_discovery_injection_rotation_days"), DEFAULT_PRIORITY_DISCOVERY_INJECTION_ROTATION_DAYS, 1, 365)
+        self.conf["priority_discovery_cooldown_enabled"] = _b(self.conf.get("priority_discovery_cooldown_enabled", DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_ENABLED))
+        self.conf["priority_discovery_cooldown_after_hours"] = _i(self.conf.get("priority_discovery_cooldown_after_hours"), DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_AFTER_HOURS, 1, 24 * 30)
+        self.conf["priority_discovery_cooldown_max_days"] = _i(self.conf.get("priority_discovery_cooldown_max_days"), DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_MAX_DAYS, 0, 365)
         self.conf["auto_problem_credentials_interval_minutes"] = _i(
             self.conf.get("auto_problem_credentials_interval_minutes"),
             DEFAULT_PROBLEM_CREDENTIAL_INTERVAL_MINUTES,
@@ -6572,6 +6743,9 @@ class WebState:
             "priority_discovery_injection_max_per_bucket": _i(cfg.get("priority_discovery_injection_max_per_bucket"), DEFAULT_PRIORITY_DISCOVERY_INJECTION_MAX_PER_BUCKET, 0, 1000),
             "priority_discovery_injection_slots_per_bucket": _i(cfg.get("priority_discovery_injection_slots_per_bucket"), DEFAULT_PRIORITY_DISCOVERY_INJECTION_SLOTS_PER_BUCKET, 1, 16),
             "priority_discovery_injection_rotation_days": _i(cfg.get("priority_discovery_injection_rotation_days"), DEFAULT_PRIORITY_DISCOVERY_INJECTION_ROTATION_DAYS, 1, 365),
+            "priority_discovery_cooldown_enabled": _b(cfg.get("priority_discovery_cooldown_enabled", DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_ENABLED)),
+            "priority_discovery_cooldown_after_hours": _i(cfg.get("priority_discovery_cooldown_after_hours"), DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_AFTER_HOURS, 1, 24 * 30),
+            "priority_discovery_cooldown_max_days": _i(cfg.get("priority_discovery_cooldown_max_days"), DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_MAX_DAYS, 0, 365),
             "auto_401_action": "close" if a401 in ("close", "disable", "停用", "关闭") else ("mark" if a401 in ("mark", "only_mark", "仅标记") else "delete"),
             "auto_quota_action": "mark" if not QUOTA_CHECKS_ENABLED else ("delete" if aq in ("delete", "del", "remove", "删除") else ("mark" if aq in ("mark", "only_mark", "仅标记") else "close")),
             "auto_allow_closed_scan": bool(cfg.get("auto_allow_scan_closed", False)),
@@ -6639,7 +6813,7 @@ class WebState:
         return {"updated_at": int(now_ts), "global": global_bucket, "panels": panels}
 
     def priority_stats_snapshot(self):
-        keys = ("d0", "d1", "d2", "d3", "d4", "d5", "d6", "reset_at_missing", "reset_at_missing_injected", "quota_exhausted", "invalid_401", "tracked")
+        keys = ("d0", "d1", "d2", "d3", "d4", "d5", "d6", "reset_at_missing", "reset_at_missing_injected", "discovery_cooldown", "quota_exhausted", "invalid_401", "tracked")
         global_counts = {key: 0 for key in keys}
         panels = {}
         for _, _, pid, panel, state in self._ordered_panels():
@@ -6652,6 +6826,12 @@ class WebState:
                 group = injected_bucket or raw_group
                 if injected_bucket:
                     counts["reset_at_missing_injected"] += 1
+                    cooldown_days = _priority_discovery_cooldown_days(
+                        {**(row or {}), "previous_discovery_bucket": injected_bucket},
+                        state.conf,
+                    )
+                    if cooldown_days > 0:
+                        counts["discovery_cooldown"] += 1
                 if group in counts:
                     counts[group] += 1
             counts["tracked"] = sum(int(counts.get(key) or 0) for key in ("d0", "d1", "d2", "d3", "d4", "d5", "d6", "reset_at_missing", "quota_exhausted", "invalid_401"))
@@ -8067,7 +8247,7 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 </div>
 <div class="section section-anchor" id="filtersSection"><div class="title">筛选与搜索</div><div class="row">
 <div class="field s4"><label>关键词</label><input id="keyword" placeholder="账号/邮箱/错误信息"></div>
-<div class="field s2"><label>状态筛选</label><select id="statusFilter"><option value="all">全部</option><option value="standby">备用 / 已停用(备用)</option><option value="active">活跃</option><option value="unknown">未知</option><option value="closed">已停用(普通)</option><option value="invalid_401">401相关 / 已停用(401)</option><option value="invalid_quota">优先级低层</option></select></div>
+<div class="field s2"><label>状态筛选</label><select id="statusFilter"><option value="all">全部</option><option value="standby">备用 / 已停用(备用)</option><option value="active">活跃</option><option value="unknown">未知</option><option value="closed">已停用(普通)</option><option value="invalid_401">401相关 / 已停用(401)</option><option value="invalid_quota">优先级低层</option><option value="discovery_injected">发现入轮询</option><option value="discovery_cooldown">发现冷却/后移</option></select></div>
 <div class="s6 note">提示: 当前页面默认作为展示看板；双击表格行仍可勾选，手动批量操作已折叠在下方。切换上方 CPA 工作区后，参数和列表会跟着切换。</div></div></div>
 <div class="section section-anchor actions-section collapsed" id="actionsSection">
 <div class="title-row action-summary"><div><div class="title">手动批量操作</div><div class="panel-manager-sub">默认折叠，主面板保持纯展示；需要人工处理时再展开。</div></div><button class="btn soft" id="btnToggleActions">展开操作</button></div>
@@ -8125,7 +8305,7 @@ const NUM=new Set(["workers","quota_workers","delete_workers","close_workers","e
 const SEL=new Set();let ROWS=[];let SUM={total:0,active:0,unknown:0,closed:0,standby:0,invalid_401:0,invalid_quota:0,panels:0};let FULL_CONFIG={};let ACTIVE_PANEL_ID="";let AUTO_STATE={};
 let PANEL_SWITCH_REQ=0;
 let DELETE_STATS={tracking_started_at:0,global:{last_24h:0,last_7d:0,total:0,review_count:0,rescue_due:0,rescue_retry_later:0,rescue_over_7d:0,rescue_attempts:0,next_rescue_at:0,rescue_by_status:{},review_by_reason:{token_expired:0,invalid_session:0,credential_issue:0,deactivated:0,other_401:0,unknown:0},by_source:{manual_delete:0,auto_401_delete:0,auto_401_close:0,auto_401_mark:0,auto_401_rescue_archive:0,auto_quota_delete:0},last_event:null},panels:{},recent_events:[],recent_review_entries:[]};
-let PRIORITY_STATS={updated_at:0,global:{d0:0,d1:0,d2:0,d3:0,d4:0,d5:0,d6:0,reset_at_missing:0,reset_at_missing_injected:0,quota_exhausted:0,invalid_401:0,tracked:0},panels:{}};
+let PRIORITY_STATS={updated_at:0,global:{d0:0,d1:0,d2:0,d3:0,d4:0,d5:0,d6:0,reset_at_missing:0,reset_at_missing_injected:0,discovery_cooldown:0,quota_exhausted:0,invalid_401:0,tracked:0},panels:{}};
 let DB_STATE={global:{db_path:"",total:0,present_remote:0,missing_remote:0,enabled:0,standby:0,invalid_401:0,quota_exhausted:0,usage_missing:0,panels:0},panels:{}};
 let QUOTA_STATS={updated_at:0,global:{invalid_quota:0,pending_recovery:0,reset_known:0,due_now:0,standby_quota:0,next_reset_at:0,next_recovery_at:0,auto_recover_enabled:false},panels:{}};
 let EMAIL_STATS={updated_at:0,next_refresh_at:0,refresh_interval_seconds:43200,global:{total:0,domain_count:0,invalid_count:0,reset_unknown:0,discovery_injected:0,domains:[],invalid:[]},panels:{}};
@@ -8206,14 +8386,14 @@ async function setActivePanel(id){try{const cfg=applyCurrentWorkspaceToConfig();
 function isQuotaDisabledRow(r){if(!r)return false;if(!r.disabled)return false;if(String(r.status||"")==="已停用(额度)")return true;const reasonLabel=String(r.disabled_reason_label||"");const reasonSource=String(r.disabled_reason_source||"");return reasonSource==="auto_quota_close"||reasonLabel.includes("额度")}
 function isQuotaTrackedRow(r){if(!r)return false;return !!r.quota_exhausted_tracked||String(r.priority_group||"")==="quota_exhausted"||String(r.status_key||"")==="invalid_quota"||isQuotaDisabledRow(r)}
 function healthyActiveRows(rows){return(rows||[]).filter(r=>String(r.status_key||"")==="active"&&!isQuotaTrackedRow(r)&&!r.invalid_401)}
-function rowMatchesStatusFilter(r,st){const key=String(st||"all");if(key==="all")return true;const statusKey=String(r&&r.status_key||"");if(key==="invalid_quota")return isQuotaTrackedRow(r);if(key==="closed")return statusKey==="closed"&&!isQuotaTrackedRow(r);if(key==="active")return statusKey==="active"&&!isQuotaTrackedRow(r);return statusKey===key}
+function rowMatchesStatusFilter(r,st){const key=String(st||"all");if(key==="all")return true;const statusKey=String(r&&r.status_key||"");if(key==="discovery_injected")return!!(r&&r.reset_at_missing_injected);if(key==="discovery_cooldown")return!!(r&&r.reset_at_missing_injected)&&Number(r.discovery_cooldown_days||0)>0;if(key==="invalid_quota")return isQuotaTrackedRow(r);if(key==="closed")return statusKey==="closed"&&!isQuotaTrackedRow(r);if(key==="active")return statusKey==="active"&&!isQuotaTrackedRow(r);return statusKey===key}
 function frows(){const kw=(document.getElementById("keyword").value||"").trim().toLowerCase();const st=document.getElementById("statusFilter").value||"all";const panel=currentPanel();return ROWS.filter(r=>{if(panel&&r.panel_id!==panel.id)return false;if(!rowMatchesStatusFilter(r,st))return false;if(!kw)return true;return[r.panel_name,r.name,r.account,r.status,r.priority_label,r.priority_group,r.usage,r.error,r.disabled_reason_label].join(" ").toLowerCase().includes(kw)})}
 function statusBadge(r){const key=String(r&&r.status_key||"unknown");const label=String(r&&r.status||"未知");const quotaTracked=isQuotaTrackedRow(r)&&key!=="invalid_401";const chipKey=quotaTracked?"invalid_quota":key;const chipLabel=quotaTracked&&key==="active"?`${label} · 低层`:label;return`<span class="status-chip status-${esc(chipKey)}">${esc(chipLabel)}</span>`}
-function priorityDetail(r){const meta=[];if(r&&r.priority_group&&/^d[0-6]$/i.test(String(r.priority_group||"")))meta.push("同一天按 reset 时间窗口粗分，同窗口同优先级");if(r&&r.db_reset_at)meta.push(`重置 ${formatTs(r.db_reset_at)}`);if(r&&r.priority_desired!==null&&r.priority_desired!==undefined&&r.priority_desired!=="")meta.push(`目标 ${r.priority_desired}`);if(r&&r.priority_current!==null&&r.priority_current!==undefined&&r.priority_current!=="")meta.push(`当前 ${r.priority_current}`);return meta.join(" · ")||(r&&r.priority_group?"已纳入分层":"未同步")}
+function priorityDetail(r){const meta=[];if(r&&r.priority_group&&/^d[0-6]$/i.test(String(r.priority_group||"")))meta.push("同一天按 reset 时间/数量窗口粗分，同窗口同优先级");if(r&&r.reset_at_missing_injected){const bucket=String(r.discovery_bucket||r.priority_group||"").toUpperCase();meta.push(`发现入轮询${bucket?` ${bucket}`:""}`);if(Number(r.discovery_injected_at||0)>0)meta.push(`入桶 ${formatTs(r.discovery_injected_at)}`);const days=Number(r.discovery_cooldown_days||0);if(days>0)meta.push(`发现冷却 ${days} 天${bucket?` -> ${bucket}`:""}`)}if(r&&r.db_reset_at)meta.push(`重置 ${formatTs(r.db_reset_at)}`);if(r&&r.priority_desired!==null&&r.priority_desired!==undefined&&r.priority_desired!=="")meta.push(`目标 ${r.priority_desired}`);if(r&&r.priority_current!==null&&r.priority_current!==undefined&&r.priority_current!=="")meta.push(`当前 ${r.priority_current}`);return meta.join(" · ")||(r&&r.priority_group?"已纳入分层":"未同步")}
 function errorTextForRow(r){if(r&&r.error)return String(r.error);if(isQuotaTrackedRow(r)&&r&&r.db_reset_at)return`额度低层 · 待 ${formatTs(r.db_reset_at)} 后恢复检查`;if(isQuotaTrackedRow(r))return"额度低层 · 等待后续恢复检查";return""}
 function emptyDeleteBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,last_24h:0,last_7d:0,total:0,review_count:0,rescue_due:0,rescue_retry_later:0,rescue_over_7d:0,rescue_attempts:0,next_rescue_at:0,rescue_by_status:{},review_by_reason:{token_expired:0,invalid_session:0,credential_issue:0,deactivated:0,other_401:0,unknown:0},by_source:{manual_delete:0,auto_401_delete:0,auto_401_close:0,auto_401_mark:0,auto_401_rescue_archive:0,auto_quota_delete:0},last_event:null}}
 function reviewReasonLabel(kind){return({token_expired:"凭证过期",invalid_session:"会话失效",credential_issue:"登录失效",deactivated:"账号停用",other_401:"其他401",unknown:"未分类"}[String(kind||"")]||"未分类")}
-function emptyPriorityBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,d0:0,d1:0,d2:0,d3:0,d4:0,d5:0,d6:0,reset_at_missing:0,reset_at_missing_injected:0,quota_exhausted:0,invalid_401:0,tracked:0}}
+function emptyPriorityBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,d0:0,d1:0,d2:0,d3:0,d4:0,d5:0,d6:0,reset_at_missing:0,reset_at_missing_injected:0,discovery_cooldown:0,quota_exhausted:0,invalid_401:0,tracked:0}}
 function emptyDbBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,db_path:"",total:0,present_remote:0,missing_remote:0,enabled:0,standby:0,invalid_401:0,quota_exhausted:0,usage_missing:0,panels:0}}
 function emptyQuotaBucket(panelId="",panelName=""){return{panel_id:panelId,panel_name:panelName,invalid_quota:0,pending_recovery:0,reset_known:0,due_now:0,standby_quota:0,next_reset_at:0,next_recovery_at:0,auto_recover_enabled:false}}
 function formatTs(ts){const n=Number(ts||0);if(!n)return"暂无";const d=new Date(n*1000);if(Number.isNaN(d.getTime()))return"暂无";const p=v=>String(v).padStart(2,"0");return`${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`}
@@ -8225,7 +8405,7 @@ function activeQuotaBucket(){const panel=currentPanel();if(!panel)return(QUOTA_S
 function export401FilenameFromHeader(resp,fallback){const cd=resp.headers.get("Content-Disposition")||"";const m=cd.match(/filename="?([^";]+)"?/i);return m&&m[1]?m[1]:fallback}
 async function export401Review(reasonKind){const globalBucket=(DELETE_STATS&&DELETE_STATS.global)||emptyDeleteBucket();const byReason=globalBucket.review_by_reason||{};const count=Number(byReason[reasonKind]||0);const reasonLabel=reviewReasonLabel(reasonKind);if(count<=0){document.getElementById("actionLine").textContent=`当前全局没有可导出的${reasonLabel}名单`;return}try{document.getElementById("actionLine").textContent=`正在导出全部${reasonLabel}名单...`;const params=new URLSearchParams();params.set("reason_kind",reasonKind);const resp=await fetch(`/api/review-401-export?${params.toString()}`,{credentials:"same-origin"});if(resp.status===401){showLogin("未登录或会话已过期，请重新登录。");return}if(!resp.ok){let text="";try{text=await resp.text()}catch(_){}throw new Error(text||`HTTP ${resp.status}`)}const blob=await resp.blob();const href=URL.createObjectURL(blob);const a=document.createElement("a");a.href=href;a.download=export401FilenameFromHeader(resp,`${reasonKind}-review-401.json`);document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),1000);document.getElementById("actionLine").textContent=`已导出全部${reasonLabel}名单，共 ${count} 条`}catch(e){document.getElementById("actionLine").textContent=`导出失败: ${e.message}`}}
 function renderDeleteStats(force=false){const grid=document.getElementById("deleteStatsGrid");const line=document.getElementById("deleteStatsLine");const recentEl=document.getElementById("deleteStatsRecent");if(!grid||!line||!recentEl)return;const panel=currentPanel();const bucket=activeDeleteBucket();const globalBucket=(DELETE_STATS&&DELETE_STATS.global)||emptyDeleteBucket();const bySource=bucket.by_source||{};const byReason=bucket.review_by_reason||{};const globalByReason=globalBucket.review_by_reason||{};const last=bucket.last_event||null;const reviewCount=Number(bucket.review_count||0);const unknownCount=Number(byReason.unknown||0)+Number(byReason.other_401||0)+Number(byReason.credential_issue||0);const scope=panel?`当前面板 ${panel.name}`:"全部面板";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,recent:(DELETE_STATS&&DELETE_STATS.recent_events)||[],review:(DELETE_STATS&&DELETE_STATS.recent_review_entries)||[]});if(!force&&key===DELETE_STATS_RENDER_KEY)return;DELETE_STATS_RENDER_KEY=key;const cards=[{label:"24小时新增",value:Number(bucket.last_24h||0),sub:"新增账号"},{label:"7天新增",value:Number(bucket.last_7d||0),sub:scope},{label:"凭证过期",value:Number(byReason.token_expired||0),sub:`全局 ${Number(globalByReason.token_expired||0)}`},{label:"会话失效",value:Number(byReason.invalid_session||0),sub:`全局 ${Number(globalByReason.invalid_session||0)}`},{label:"工作区停用",value:Number(byReason.deactivated||0),sub:`全局 ${Number(globalByReason.deactivated||0)}`},{label:"救援到期",value:Number(bucket.rescue_due||0),sub:`重试 ${Number(bucket.rescue_retry_later||0)} · 超7天 ${Number(bucket.rescue_over_7d||0)}`},{label:"最近处理",value:last?`${Number(last.count||0)} 个`:"暂无",sub:last?`${last.panel_name||scope} · ${deleteSourceLabel(last.source)} · ${formatTs(last.ts)}`:"暂无"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");const started=formatTs(DELETE_STATS&&DELETE_STATS.tracking_started_at);line.textContent=`${scope} · 当前核查名单 ${reviewCount} 条；自动删除 ${Number(bySource.auto_401_delete||0)} 条，自动标记 ${Number(bySource.auto_401_mark||0)} 条，救援归档 ${Number(bySource.auto_401_rescue_archive||0)} 条。统计开始于 ${started}。`;const review=Array.isArray(DELETE_STATS&&DELETE_STATS.recent_review_entries)?DELETE_STATS.recent_review_entries:[];recentEl.textContent=review.length?`最近加入核查名单: ${review.slice(0,3).map(item=>`${formatTs(item.last_seen_at)} ${item.panel_name||item.panel_id||"-"} ${reviewReasonLabel(item.reason_kind)} ${item.account||item.name}`).join(" | ")}`:"暂无401核查名单记录。"}
-function renderPriorityStats(force=false){const grid=document.getElementById("priorityStatsGrid");const line=document.getElementById("priorityStatsLine");if(!grid||!line)return;const panel=currentPanel();const bucket=activePriorityBucket();const dbBucket=activeDbBucket();const scope=panel?`当前面板 ${panel.name}`:"全部面板";const schedule=panel?scheduleForPanel(panel.id):null;const nextFrontier=schedule&&Number(schedule.next_frontier_run_at||0)>0?formatTs(schedule.next_frontier_run_at):"暂无";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,dbBucket,updated_at:(PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0});if(!force&&key===PRIORITY_STATS_RENDER_KEY)return;PRIORITY_STATS_RENDER_KEY=key;const cards=[{label:"已纳入分层",value:Number(bucket.tracked||0),sub:`在线 ${Number(dbBucket.present_remote||0)}`},{label:"D0",value:Number(bucket.d0||0),sub:"最高层"},{label:"D1",value:Number(bucket.d1||0),sub:"次高层"},{label:"D2",value:Number(bucket.d2||0),sub:"近两天重置"},{label:"D3",value:Number(bucket.d3||0),sub:"中段层"},{label:"D4",value:Number(bucket.d4||0),sub:"中后段"},{label:"D5",value:Number(bucket.d5||0),sub:"后段层"},{label:"D6",value:Number(bucket.d6||0),sub:"最后使用"},{label:"额度低层",value:Number(bucket.quota_exhausted||0),sub:"降级等待恢复"},{label:"401停用",value:Number(bucket.invalid_401||0),sub:"不参与轮询"},{label:"待发现",value:Number(bucket.reset_at_missing||0),sub:"还没排入轮询"},{label:"发现入轮询",value:Number(bucket.reset_at_missing_injected||0),sub:"已放入D桶尾部"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");if(Number(bucket.tracked||0)<=0){line.textContent=`${scope} · 还没有拿到优先级分层数据，先执行一次“同步状态库”或“刷新账号列表”。`;return}line.textContent=panel?`${scope} · 最近同步 ${formatTs((PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0)} · 下次有问题凭证处理 ${nextFrontier}。优先级分桶每日低风险同步；规则：D桶优先，缺reset先进入待发现；被注入后计入D桶尾部轮询，额度低层豁免；每日低风险同步只写priority。`:`${scope} · 最近同步 ${formatTs((PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0)}。规则：D桶优先，缺reset先进入待发现；被注入后计入D桶尾部轮询，额度低层豁免；每日低风险同步只写priority。`}
+function renderPriorityStats(force=false){const grid=document.getElementById("priorityStatsGrid");const line=document.getElementById("priorityStatsLine");if(!grid||!line)return;const panel=currentPanel();const bucket=activePriorityBucket();const dbBucket=activeDbBucket();const scope=panel?`当前面板 ${panel.name}`:"全部面板";const schedule=panel?scheduleForPanel(panel.id):null;const nextFrontier=schedule&&Number(schedule.next_frontier_run_at||0)>0?formatTs(schedule.next_frontier_run_at):"暂无";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,dbBucket,updated_at:(PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0});if(!force&&key===PRIORITY_STATS_RENDER_KEY)return;PRIORITY_STATS_RENDER_KEY=key;const cards=[{label:"已纳入分层",value:Number(bucket.tracked||0),sub:`在线 ${Number(dbBucket.present_remote||0)}`},{label:"D0",value:Number(bucket.d0||0),sub:"最高层"},{label:"D1",value:Number(bucket.d1||0),sub:"次高层"},{label:"D2",value:Number(bucket.d2||0),sub:"近两天重置"},{label:"D3",value:Number(bucket.d3||0),sub:"中段层"},{label:"D4",value:Number(bucket.d4||0),sub:"中后段"},{label:"D5",value:Number(bucket.d5||0),sub:"后段层"},{label:"D6",value:Number(bucket.d6||0),sub:"最后使用"},{label:"额度低层",value:Number(bucket.quota_exhausted||0),sub:"降级等待恢复"},{label:"401停用",value:Number(bucket.invalid_401||0),sub:"不参与轮询"},{label:"待发现",value:Number(bucket.reset_at_missing||0),sub:"还没排入轮询"},{label:"发现入轮询",value:Number(bucket.reset_at_missing_injected||0),sub:"已参与D桶"},{label:"发现冷却",value:Number(bucket.discovery_cooldown||0),sub:"无reset逐日后移"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");if(Number(bucket.tracked||0)<=0){line.textContent=`${scope} · 还没有拿到优先级分层数据，先执行一次“同步状态库”或“刷新账号列表”。`;return}line.textContent=panel?`${scope} · 最近同步 ${formatTs((PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0)} · 下次有问题凭证处理 ${nextFrontier}。优先级分桶每日低风险同步；规则：D桶优先，缺reset先进入待发现；健康待发现可入D桶，若仍无reset会按日后移降温，额度低层豁免；每日低风险同步只写priority。`:`${scope} · 最近同步 ${formatTs((PRIORITY_STATS&&PRIORITY_STATS.updated_at)||0)}。规则：D桶优先，缺reset先进入待发现；健康待发现可入D桶，若仍无reset会按日后移降温，额度低层豁免；每日低风险同步只写priority。`}
 function renderQuotaStats(force=false){const grid=document.getElementById("quotaStatsGrid");const line=document.getElementById("quotaStatsLine");if(!grid||!line)return;const panel=currentPanel();const bucket=activeQuotaBucket();const dbBucket=activeDbBucket();const scope=panel?`当前面板 ${panel.name}`:"全部面板";const key=JSON.stringify({scope:panel?panel.id:"all",bucket,dbBucket,enabled:QUOTA_CHECKS_ENABLED});if(!force&&key===QUOTA_STATS_RENDER_KEY)return;QUOTA_STATS_RENDER_KEY=key;if(!QUOTA_CHECKS_ENABLED){grid.innerHTML=`<div class="delete-card"><div class="k">额度功能状态</div><div class="v">已暂停</div><div class="s">${esc(scope)}</div></div>`;line.textContent=`${scope} · ${QUOTA_DISABLED_MESSAGE}`;return}const cards=[{label:"额度低层",value:Number(bucket.invalid_quota||0),sub:"当前总数"},{label:"已记录 reset",value:Number(bucket.reset_known||0),sub:`usage空白 ${Number(dbBucket.usage_missing||0)}`},{label:"到点待复查",value:Number(bucket.due_now||0),sub:bucket.auto_recover_enabled?"自动重检":"仅手动触发"},{label:"下次恢复检查",value:(bucket.next_recovery_at?formatTs(bucket.next_recovery_at):"暂无"),sub:`最近 reset ${bucket.next_reset_at?formatTs(bucket.next_reset_at):"暂无"}`},{label:"备用池低层",value:Number(bucket.standby_quota||0),sub:scope},{label:"401停用",value:Number(dbBucket.invalid_401||0),sub:"独立统计"}];grid.innerHTML=cards.map(card=>`<div class="delete-card"><div class="k">${esc(card.label)}</div><div class="v">${esc(String(card.value))}</div><div class="s">${esc(card.sub)}</div></div>`).join("");line.textContent=`${scope} · 额度低层账号保持启用，但不会进入前沿窗口；恢复检查只复查 reset 已到的账号。`}
 function renderTaskStack(force=false){return}
 function head(auto=AUTO_STATE,force=false){const panel=currentPanel();const panelRows=currentPanelRows();const dbBucket=activeDbBucket();const quotaBucket=activeQuotaBucket();const priorityBucket=activePriorityBucket();const healthy=healthyActiveRows(panelRows).length;const closed=panelRows.filter(r=>String(r.status_key||"")==="closed").length;const standby=panelRows.filter(r=>String(r.status_key||"")==="standby").length;const invalid401=Number(dbBucket.invalid_401||priorityBucket.invalid_401||0);const quotaLow=Number(quotaBucket.invalid_quota||priorityBucket.quota_exhausted||dbBucket.quota_exhausted||0);const summary=document.getElementById("summaryLine");if(summary)summary.textContent=panel?`当前工作区 ${panel.name} · 可用 ${healthy} · 普通停用 ${closed} · 备用 ${standby} · 401 ${invalid401} · 额度低层 ${quotaLow}`:`全部面板视图 · 可用 ${healthyActiveRows(ROWS).length} · 401 ${Number(((DB_STATE&&DB_STATE.global)||{}).invalid_401||0)} · 额度低层 ${Number((((QUOTA_STATS&&QUOTA_STATS.global)||{}).invalid_quota)||0)} · 面板 ${SUM.panels||0}`;const autoLine=document.getElementById("autoLine");if(autoLine)autoLine.textContent=`自动调度状态: ${(auto&&auto.status)||"未启动"} (${auto&&auto.running?"运行中":"停止"})`;renderHero(auto);renderStatusStrip(auto,force);renderInsightsCharts(force);renderDeleteStats(force);renderPriorityStats(force);renderQuotaStats(force);renderContextRibbon();syncSectionNavActive()}
@@ -8273,11 +8453,11 @@ if(scopeEl)scopeEl.textContent=`${scope} · 展示看板模式：健康、分层
 const healthParts=[{key:"active",label:"健康",value:counts.active,color:chartColor("active")},{key:"standby",label:"备用",value:counts.standby,color:chartColor("standby")},{key:"closed",label:"停用",value:counts.closed,color:chartColor("closed")},{key:"invalid_401",label:"401",value:counts.invalid_401,color:chartColor("invalid_401")},{key:"invalid_quota",label:"低层",value:counts.invalid_quota,color:chartColor("invalid_quota")},{key:"unknown",label:"未知",value:counts.unknown,color:chartColor("unknown")}];
 healthEl.innerHTML=`<div class="chart-head"><div><div class="chart-title">账号健康占比</div><div class="chart-sub">${esc(scope)} · 共 ${total} 个账号</div></div><div class="chart-meta">健康率 ${healthyRate}%</div></div><div class="donut-wrap"><div class="donut-viz" style="--donut:${donutGradient(healthParts)}"><div class="donut-center"><div class="big">${esc(String(counts.active))}</div><div class="small">健康</div></div></div>${renderLegend(healthParts)}</div>`;
 const priorityItems=[...(["d0","d1","d2","d3","d4","d5","d6"].map((key,idx)=>({label:key.toUpperCase(),value:Number(priorityBucket[key]||0),color:`linear-gradient(90deg,hsl(${205+idx*9} 78% 62%),hsl(${205+idx*9} 70% 42%))`}))),{label:"待发现",value:Number(priorityBucket.reset_at_missing||0),color:"linear-gradient(90deg,#9db4ff,#6374d8)"},{label:"低层",value:Number(priorityBucket.quota_exhausted||0),color:"linear-gradient(90deg,#f2c36b,#dc8c27)"}];
-priorityEl.innerHTML=`<div class="chart-head"><div><div class="chart-title">账号分层</div><div class="chart-sub">已纳入 ${Number(priorityBucket.tracked||0)} · 待发现 ${Number(priorityBucket.reset_at_missing||0)} · 发现入轮询 ${Number(priorityBucket.reset_at_missing_injected||0)}</div></div><div class="chart-meta">D 桶排序</div></div>${Number(priorityBucket.tracked||0)>0?renderBarList(priorityItems):'<div class="chart-empty">暂无分层数据<br>先刷新账号列表或同步状态库</div>'}`;
+priorityEl.innerHTML=`<div class="chart-head"><div><div class="chart-title">账号分层</div><div class="chart-sub">已纳入 ${Number(priorityBucket.tracked||0)} · 待发现 ${Number(priorityBucket.reset_at_missing||0)} · 发现入轮询 ${Number(priorityBucket.reset_at_missing_injected||0)} · 冷却 ${Number(priorityBucket.discovery_cooldown||0)}</div></div><div class="chart-meta">D 桶排序</div></div>${Number(priorityBucket.tracked||0)>0?renderBarList(priorityItems):'<div class="chart-empty">暂无分层数据<br>先刷新账号列表或同步状态库</div>'}`;
 const reasons=(deleteBucket.review_by_reason)||{};
 const issueItems=[{label:"凭证",value:Number(reasons.token_expired||0),color:"linear-gradient(180deg,#ff8ab5,#d94d75)"},{label:"会话",value:Number(reasons.invalid_session||0),color:"linear-gradient(180deg,#f5b46c,#cb7a25)"},{label:"停用",value:Number(reasons.deactivated||0),color:"linear-gradient(180deg,#9ab3c6,#607a8e)"},{label:"其他",value:Number(reasons.other_401||0)+Number(reasons.credential_issue||0),color:"linear-gradient(180deg,#8da2ff,#5262bd)"},{label:"未知",value:Number(reasons.unknown||0),color:"linear-gradient(180deg,#70c8f6,#2e78a8)"}];
 issueEl.innerHTML=`<div class="chart-head"><div><div class="chart-title">401 核查构成</div><div class="chart-sub">24h新增 ${Number(deleteBucket.last_24h||0)} · 7天 ${Number(deleteBucket.last_7d||0)} · 今日救援 ${Number(deleteBucket.rescue_due||0)}</div></div><div class="chart-meta">核查 ${Number(deleteBucket.review_count||0)}</div></div>${renderMiniBars(issueItems)}`;
-const opsKpis=[{label:"健康率",value:`${healthyRate}%`,sub:`健康 ${counts.active} / 总数 ${total}`},{label:"待发现",value:Number(priorityBucket.reset_at_missing||0),sub:"尚未排入轮询"},{label:"发现入轮询",value:Number(priorityBucket.reset_at_missing_injected||0),sub:"已计入D桶尾部"},{label:"风险账号",value:riskTotal,sub:`401 ${counts.invalid_401} · 低层 ${counts.invalid_quota}`},{label:"备用池",value:counts.standby,sub:`停用 ${counts.closed} · 未知 ${counts.unknown}`}];
+const opsKpis=[{label:"健康率",value:`${healthyRate}%`,sub:`健康 ${counts.active} / 总数 ${total}`},{label:"待发现",value:Number(priorityBucket.reset_at_missing||0),sub:"尚未排入轮询"},{label:"发现入轮询",value:Number(priorityBucket.reset_at_missing_injected||0),sub:`冷却 ${Number(priorityBucket.discovery_cooldown||0)}`},{label:"风险账号",value:riskTotal,sub:`401 ${counts.invalid_401} · 低层 ${counts.invalid_quota}`},{label:"备用池",value:counts.standby,sub:`停用 ${counts.closed} · 未知 ${counts.unknown}`}];
 const opsBars=[{label:"健康",value:counts.active,color:"linear-gradient(90deg,#3fc58b,#1f9c6b)"},{label:"待发现",value:Number(priorityBucket.reset_at_missing||0),color:"linear-gradient(90deg,#9db4ff,#6374d8)"},{label:"备用",value:counts.standby,color:"linear-gradient(90deg,#8d7cf6,#5965d8)"},{label:"401",value:counts.invalid_401,color:"linear-gradient(90deg,#ff8ab5,#d94d75)"},{label:"低层",value:counts.invalid_quota,color:"linear-gradient(90deg,#f2c36b,#dc8c27)"}];
 const nextText=nextTask?`${nextTask.panel_name} · ${nextRunKindLabel(nextTask.kind)} · ${formatTs(nextTask.at)} · ${formatRemaining(nextTask.at)}`:"自动调度暂无待执行任务";
 opsEl.innerHTML=`<div class="chart-head"><div><div class="chart-title">运营态势</div><div class="chart-sub">纯展示视图 · 操作区未展开时不显示勾选列</div></div><div class="chart-meta">看板模式</div></div>${renderKpiPills(opsKpis)}<div class="ops-meter" style="--ok:${healthyRate}%"></div><div style="margin-top:12px">${renderBarList(opsBars)}</div><div class="ops-next">下一条任务：${esc(nextText)}</div>`;

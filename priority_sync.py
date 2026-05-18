@@ -62,6 +62,9 @@ DEFAULT_PRIORITY_DISCOVERY_INJECTION_MIN_PER_BUCKET = 50
 DEFAULT_PRIORITY_DISCOVERY_INJECTION_MAX_PER_BUCKET = 100
 DEFAULT_PRIORITY_DISCOVERY_INJECTION_SLOTS_PER_BUCKET = 1
 DEFAULT_PRIORITY_DISCOVERY_INJECTION_ROTATION_DAYS = 21
+DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_ENABLED = True
+DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_AFTER_HOURS = 24
+DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_MAX_DAYS = len(DAY_BUCKETS) - 1
 
 
 class SyncError(RuntimeError):
@@ -93,6 +96,11 @@ class CredentialPlan:
     discovery_injected: bool = False
     discovery_bucket: str = ""
     discovery_slot: int = 0
+    discovery_injected_at: int = 0
+    discovery_cooldown_days: int = 0
+    discovery_cooldown_bucket: str = ""
+    discovery_cooldown_applied: bool = False
+    previous_discovery_bucket: str = ""
     first_seen_at: int = 0
     last_seen_at: int = 0
     updated_at: int = 0
@@ -355,6 +363,28 @@ def normalize_priority_adaptive_rotation_config(config: dict) -> dict:
     }
 
 
+def normalize_priority_discovery_cooldown_config(config: dict) -> dict:
+    config = config or {}
+    return {
+        "enabled": bool_config(
+            config.get("priority_discovery_cooldown_enabled", config.get("discovery_cooldown_enabled", config.get("enabled"))),
+            DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_ENABLED,
+        ),
+        "after_hours": int_config(
+            config.get("priority_discovery_cooldown_after_hours", config.get("discovery_cooldown_after_hours", config.get("after_hours"))),
+            DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_AFTER_HOURS,
+            1,
+            24 * 30,
+        ),
+        "max_days": int_config(
+            config.get("priority_discovery_cooldown_max_days", config.get("discovery_cooldown_max_days", config.get("max_days"))),
+            DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_MAX_DAYS,
+            0,
+            365,
+        ),
+    }
+
+
 def priority_rotation_bucket_size(total: int, config: dict) -> int:
     total = int_config(total, 0, 0, 10 ** 9)
     if total <= 0:
@@ -416,6 +446,45 @@ def priority_rotation_sort_key(item: CredentialPlan) -> tuple:
     )
 
 
+def discovery_cooldown_anchor(item: CredentialPlan, now_ts: Optional[int] = None) -> int:
+    now_ts = int_config(now_ts if now_ts is not None else int(time.time()), int(time.time()), 0, 10 ** 10)
+    stored = int_config(item.discovery_injected_at, 0, 0, 10 ** 10)
+    if stored > 0:
+        return min(stored, now_ts)
+    if item.previous_discovery_bucket in DAY_BUCKETS:
+        for ts in (item.last_priority_applied_at, item.updated_at, item.last_seen_at, item.first_seen_at):
+            value = int_config(ts, 0, 0, 10 ** 10)
+            if value > 0:
+                return min(value, now_ts)
+    return now_ts
+
+
+def discovery_cooldown_days(item: CredentialPlan, config: dict, now_ts: Optional[int] = None) -> int:
+    cfg = normalize_priority_discovery_cooldown_config(config)
+    if not cfg["enabled"]:
+        return 0
+    now_ts = int_config(now_ts if now_ts is not None else int(time.time()), int(time.time()), 0, 10 ** 10)
+    anchor = discovery_cooldown_anchor(item, now_ts)
+    age_seconds = max(0, now_ts - anchor)
+    after_seconds = max(1, int(cfg["after_hours"]) * 3600)
+    days = age_seconds // after_seconds
+    return max(0, min(int(cfg["max_days"]), int(days)))
+
+
+def discovery_cooldown_index(item: CredentialPlan, base_bucket_index: int, bucket_count: int, config: dict, now_ts: Optional[int] = None) -> int:
+    now_ts = int_config(now_ts if now_ts is not None else int(time.time()), int(time.time()), 0, 10 ** 10)
+    base_idx = int_config(base_bucket_index, 0, 0, 10 ** 9)
+    anchor = discovery_cooldown_anchor(item, now_ts)
+    item.discovery_injected_at = int(anchor)
+    days = discovery_cooldown_days(item, config, now_ts)
+    max_index = max(int_config(bucket_count, 1, 1, 10 ** 9) - 1, len(DAY_BUCKETS) - 1)
+    target_idx = min(max_index, base_idx + int(days))
+    item.discovery_cooldown_days = int(days)
+    item.discovery_cooldown_bucket = priority_rotation_group_for_index(target_idx) if days > 0 else ""
+    item.discovery_cooldown_applied = bool(days > 0 and target_idx > base_idx)
+    return target_idx
+
+
 def apply_priority_adaptive_rotation(records: List[CredentialPlan], config: dict) -> dict:
     cfg = normalize_priority_adaptive_rotation_config(config)
     if not cfg["enabled"] or not records:
@@ -435,9 +504,12 @@ def apply_priority_adaptive_rotation(records: List[CredentialPlan], config: dict
     bucket_count = priority_rotation_bucket_count(total, config)
     if total <= 0 or bucket_size <= 0 or bucket_count <= 0:
         return {"enabled": True, "bucket_size": 0, "bucket_count": 0, "healthy_known": total}
+    now_ts = int(time.time())
     healthy.sort(key=priority_rotation_sort_key)
     for index, item in enumerate(healthy):
         bucket_index = min(bucket_count - 1, (index * bucket_count) // total)
+        if item.priority_group == "reset_at_missing":
+            bucket_index = discovery_cooldown_index(item, bucket_index, bucket_count, config, now_ts)
         group = priority_rotation_group_for_index(bucket_index)
         if item.priority_group == "reset_at_missing":
             item.discovery_injected = True
@@ -445,7 +517,17 @@ def apply_priority_adaptive_rotation(records: List[CredentialPlan], config: dict
             item.discovery_slot = 0
         else:
             item.priority_group = group
+            item.discovery_injected_at = 0
+            item.discovery_cooldown_days = 0
+            item.discovery_cooldown_bucket = ""
+            item.discovery_cooldown_applied = False
         item.desired_priority = priority_rotation_priority_for_index(bucket_index)
+    for item in records:
+        if not (item.priority_group == "reset_at_missing" and item.discovery_injected):
+            item.discovery_injected_at = 0
+            item.discovery_cooldown_days = 0
+            item.discovery_cooldown_bucket = ""
+            item.discovery_cooldown_applied = False
     return {
         "enabled": True,
         "bucket_size": bucket_size,
@@ -510,7 +592,14 @@ def priority_discovery_slot_priority(bucket: str, slot_index: int = 0, slots_per
 
 def apply_priority_discovery_injection(records: List[CredentialPlan], config: dict) -> dict:
     cfg = normalize_priority_discovery_injection_config(config)
-    if not cfg["enabled"] or cfg["max_per_bucket"] <= 0 or not records:
+    if not records:
+        return {"enabled": bool(cfg["enabled"]), "injected": 0, "by_bucket": {}}
+    if not cfg["enabled"] or cfg["max_per_bucket"] <= 0:
+        for item in records:
+            item.discovery_injected_at = 0
+            item.discovery_cooldown_days = 0
+            item.discovery_cooldown_bucket = ""
+            item.discovery_cooldown_applied = False
         return {"enabled": bool(cfg["enabled"]), "injected": 0, "by_bucket": {}}
 
     known_counts = {bucket: 0 for bucket in DAY_BUCKETS}
@@ -531,6 +620,11 @@ def apply_priority_discovery_injection(records: List[CredentialPlan], config: di
     injected = 0
     by_bucket = {bucket: 0 for bucket in DAY_BUCKETS}
     if not candidates:
+        for item in records:
+            item.discovery_injected_at = 0
+            item.discovery_cooldown_days = 0
+            item.discovery_cooldown_bucket = ""
+            item.discovery_cooldown_applied = False
         return {"enabled": True, "injected": 0, "by_bucket": by_bucket}
 
     ratio_cap = (known_total * int(cfg["ratio_percent"]) + 99) // 100 if known_total > 0 else 0
@@ -543,15 +637,22 @@ def apply_priority_discovery_injection(records: List[CredentialPlan], config: di
     if cap < len(candidates) and cap > peer_bucket_size and peer_bucket_size > 0:
         cap = max(peer_bucket_size, (cap // peer_bucket_size) * peer_bucket_size)
     if cap <= 0:
+        for item in records:
+            item.discovery_injected_at = 0
+            item.discovery_cooldown_days = 0
+            item.discovery_cooldown_bucket = ""
+            item.discovery_cooldown_applied = False
         return {"enabled": True, "injected": 0, "by_bucket": by_bucket}
 
     # CLI plan has no reliable last-applied timestamp; stable hash keeps distribution deterministic.
     candidates.sort(key=lambda x: x[0])
     known_bucket_count = (known_total + peer_bucket_size - 1) // peer_bucket_size if known_total > 0 else 0
     slots = int(cfg["slots_per_bucket"])
+    now_ts = int(time.time())
     for index, (digest, item) in enumerate(candidates[:cap]):
         discovery_block = index // max(1, peer_bucket_size)
         target_index = discovery_block if known_bucket_count <= 0 else min(discovery_block, max(0, known_bucket_count - 1))
+        target_index = discovery_cooldown_index(item, target_index, max(known_bucket_count, 1), config, now_ts)
         bucket = priority_rotation_group_for_index(target_index)
         slot = 0 if slots <= 1 else digest % slots
         item.desired_priority = priority_discovery_slot_priority(bucket, slot, slots)
@@ -560,6 +661,12 @@ def apply_priority_discovery_injection(records: List[CredentialPlan], config: di
         item.discovery_slot = int(slot)
         injected += 1
         by_bucket[bucket] = int(by_bucket.get(bucket) or 0) + 1
+    for item in records:
+        if not (item.priority_group == "reset_at_missing" and item.discovery_injected):
+            item.discovery_injected_at = 0
+            item.discovery_cooldown_days = 0
+            item.discovery_cooldown_bucket = ""
+            item.discovery_cooldown_applied = False
     return {"enabled": True, "injected": injected, "by_bucket": by_bucket}
 
 
@@ -930,6 +1037,7 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
     )
     root_adaptive_rotation = normalize_priority_adaptive_rotation_config(config)
     root_discovery_injection = normalize_priority_discovery_injection_config(config)
+    root_discovery_cooldown = normalize_priority_discovery_cooldown_config(config)
     panel_defs = {}
     for panel in (config.get("panels") or []):
         panel_id = str(panel.get("id") or "").strip()
@@ -958,6 +1066,15 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
                 if raw_key in panel:
                     panel_discovery_injection[short_key] = panel.get(raw_key)
             panel_discovery_injection = normalize_priority_discovery_injection_config(panel_discovery_injection)
+            panel_discovery_cooldown = dict(root_discovery_cooldown)
+            for raw_key, short_key in (
+                ("priority_discovery_cooldown_enabled", "enabled"),
+                ("priority_discovery_cooldown_after_hours", "after_hours"),
+                ("priority_discovery_cooldown_max_days", "max_days"),
+            ):
+                if raw_key in panel:
+                    panel_discovery_cooldown[short_key] = panel.get(raw_key)
+            panel_discovery_cooldown = normalize_priority_discovery_cooldown_config(panel_discovery_cooldown)
             panel_defs[panel_id] = {
                 "name": str(panel.get("name") or panel_id).strip(),
                 "base_url": str(panel.get("base_url") or "").strip(),
@@ -969,6 +1086,7 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
                 ),
                 "priority_adaptive_rotation": panel_adaptive_rotation,
                 "priority_discovery_injection": panel_discovery_injection,
+                "priority_discovery_cooldown": panel_discovery_cooldown,
             }
 
     panel_clients = {
@@ -1006,6 +1124,10 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
             continue
         local_row = (local_state_maps.get(panel_id) or {}).get(name) or {}
         classification, reset_at, reason = classify_row(row, review_401, disabled_reasons)
+        previous_discovery_bucket = injected_bucket_from_priority(
+            str(local_row.get("priority_group") or ""),
+            optional_int(local_row.get("priority_desired")),
+        )
         current_disabled = bool(remote.get("disabled"))
         desired_disabled = classification == "invalid_401"
         if classification == "reset_at_missing":
@@ -1045,6 +1167,17 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
                 last_seen_at=int_config(local_row.get("last_seen_at"), 0, 0, 10 ** 10),
                 updated_at=int_config(local_row.get("updated_at") or local_row.get("last_state_sync_at"), 0, 0, 10 ** 10),
                 last_priority_applied_at=int_config(local_row.get("last_priority_applied_at"), 0, 0, 10 ** 10),
+                discovery_injected_at=(
+                    int_config(local_row.get("discovery_injected_at"), 0, 0, 10 ** 10)
+                    if previous_discovery_bucket
+                    else 0
+                ),
+                discovery_cooldown_days=(
+                    int_config(local_row.get("discovery_cooldown_days"), 0, 0, 365)
+                    if previous_discovery_bucket
+                    else 0
+                ),
+                previous_discovery_bucket=previous_discovery_bucket,
             )
         )
 
@@ -1056,7 +1189,16 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
             priority_reset_window_minutes=panel_defs[panel_id].get("priority_reset_window_minutes") or root_priority_reset_window_minutes,
         )
         rotation_config = panel_defs[panel_id].get("priority_adaptive_rotation") or root_adaptive_rotation
-        rotation_summary = apply_priority_adaptive_rotation(records, rotation_config)
+        cooldown_config = panel_defs[panel_id].get("priority_discovery_cooldown") or root_discovery_cooldown
+        rotation_runtime_config = dict(rotation_config)
+        rotation_runtime_config.update(
+            {
+                "priority_discovery_cooldown_enabled": cooldown_config.get("enabled"),
+                "priority_discovery_cooldown_after_hours": cooldown_config.get("after_hours"),
+                "priority_discovery_cooldown_max_days": cooldown_config.get("max_days"),
+            }
+        )
+        rotation_summary = apply_priority_adaptive_rotation(records, rotation_runtime_config)
         if bool((rotation_summary or {}).get("enabled")):
             by_bucket = {bucket: 0 for bucket in DAY_BUCKETS}
             for item in records:
@@ -1068,9 +1210,17 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
                 "by_bucket": by_bucket,
             }
         else:
+            discovery_runtime_config = dict(panel_defs[panel_id].get("priority_discovery_injection") or root_discovery_injection)
+            discovery_runtime_config.update(
+                {
+                    "priority_discovery_cooldown_enabled": cooldown_config.get("enabled"),
+                    "priority_discovery_cooldown_after_hours": cooldown_config.get("after_hours"),
+                    "priority_discovery_cooldown_max_days": cooldown_config.get("max_days"),
+                }
+            )
             discovery_summary = apply_priority_discovery_injection(
                 records,
-                panel_defs[panel_id].get("priority_discovery_injection") or root_discovery_injection,
+                discovery_runtime_config,
             )
         group_counts = collect_priority_group_counts(records)
         summary[panel_id] = {
@@ -1083,6 +1233,7 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
             "rotation_bucket_size": int((rotation_summary or {}).get("bucket_size") or 0),
             "rotation_bucket_count": int((rotation_summary or {}).get("bucket_count") or 0),
             "discovery_injected": int(discovery_summary.get("injected") or 0),
+            "discovery_cooldown": sum(1 for item in records if item.discovery_injected and item.discovery_cooldown_days > 0),
             "discovery_injected_by_bucket": discovery_summary.get("by_bucket") or {},
             "priority_groups": group_counts,
         }
@@ -1116,6 +1267,8 @@ def sync_priority_plan_to_db(config_path: Path, plan: List[CredentialPlan], appl
                     "priority_desired": item.desired_priority,
                     "priority_group": item.priority_group,
                     "last_priority_applied_at": applied_at if applied and item.classification != "invalid_401" else None,
+                    "discovery_injected_at": item.discovery_injected_at if item.discovery_injected else 0,
+                    "discovery_cooldown_days": item.discovery_cooldown_days if item.discovery_injected else 0,
                 }
             )
         db.update_priority_records(payload, applied_at=applied_at)
@@ -1184,6 +1337,9 @@ def apply_plan(config: dict, cpamanager_base: str, plan: List[CredentialPlan], o
                     "discovery_injected": bool(item.discovery_injected),
                     "discovery_bucket": item.discovery_bucket,
                     "discovery_slot": item.discovery_slot,
+                    "discovery_injected_at": item.discovery_injected_at,
+                    "discovery_cooldown_days": item.discovery_cooldown_days,
+                    "discovery_cooldown_bucket": item.discovery_cooldown_bucket,
                     "reset_at": item.current_reset_at,
                     "priority_bias": item.priority_bias,
                     "reason": item.reason,
@@ -1267,6 +1423,9 @@ def print_plan(plan: List[CredentialPlan], summary: dict, only_panel: Optional[s
                 "discovery_injected": bool(item.discovery_injected),
                 "discovery_bucket": item.discovery_bucket,
                 "discovery_slot": item.discovery_slot,
+                "discovery_injected_at": item.discovery_injected_at,
+                "discovery_cooldown_days": item.discovery_cooldown_days,
+                "discovery_cooldown_bucket": item.discovery_cooldown_bucket,
                 "current_disabled": item.current_disabled,
                 "desired_disabled": item.desired_disabled,
                 "current_priority": item.current_priority,
@@ -1327,6 +1486,7 @@ def summarize_changes(plan: List[CredentialPlan]) -> dict:
         "quota_exhausted": sum(1 for item in plan if item.classification == "quota_exhausted"),
         "disabled_401": sum(1 for item in plan if item.classification == "invalid_401"),
         "discovery_injected": sum(1 for item in plan if item.discovery_injected),
+        "discovery_cooldown": sum(1 for item in plan if item.discovery_injected and item.discovery_cooldown_days > 0),
         "priority_groups": group_counts,
     }
 

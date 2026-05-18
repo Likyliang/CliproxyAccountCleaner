@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PRIORITY_GROUPS = ("d0", "d1", "d2", "d3", "d4", "d5", "d6", "reset_at_missing", "quota_exhausted", "invalid_401")
+DISCOVERY_RESET_MISSING_PRIORITY = 10_000_000 - (len([g for g in PRIORITY_GROUPS if g.startswith("d")]) * 100_000)
 
 
 def data_dir_path(config_path=None) -> Path:
@@ -106,6 +107,8 @@ class CredentialDB:
                     last_401_check_at INTEGER NOT NULL DEFAULT 0,
                     last_quota_check_at INTEGER NOT NULL DEFAULT 0,
                     last_priority_applied_at INTEGER NOT NULL DEFAULT 0,
+                    discovery_injected_at INTEGER NOT NULL DEFAULT 0,
+                    discovery_cooldown_days INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (panel_id, name)
@@ -144,6 +147,25 @@ class CredentialDB:
                 self._conn.execute("ALTER TABLE credential_state ADD COLUMN primary_reset_at INTEGER NOT NULL DEFAULT 0")
             if "individual_reset_at" not in columns:
                 self._conn.execute("ALTER TABLE credential_state ADD COLUMN individual_reset_at INTEGER NOT NULL DEFAULT 0")
+            if "discovery_injected_at" not in columns:
+                self._conn.execute("ALTER TABLE credential_state ADD COLUMN discovery_injected_at INTEGER NOT NULL DEFAULT 0")
+            if "discovery_cooldown_days" not in columns:
+                self._conn.execute("ALTER TABLE credential_state ADD COLUMN discovery_cooldown_days INTEGER NOT NULL DEFAULT 0")
+            self._conn.execute(
+                """
+                UPDATE credential_state
+                SET discovery_injected_at = COALESCE(
+                        NULLIF(last_priority_applied_at, 0),
+                        NULLIF(updated_at, 0),
+                        CAST(strftime('%s','now') AS INTEGER)
+                    ),
+                    discovery_cooldown_days = COALESCE(discovery_cooldown_days, 0)
+                WHERE discovery_injected_at = 0
+                  AND priority_group = 'reset_at_missing'
+                  AND COALESCE(priority_desired, 0) > ?
+                """,
+                (DISCOVERY_RESET_MISSING_PRIORITY,),
+            )
             self._conn.execute(
                 """
                 INSERT INTO db_meta(key, value)
@@ -443,6 +465,10 @@ class CredentialDB:
                     "priority_desired": self._to_int(record.get("priority_desired")) if record.get("priority_desired") is not None else None,
                     "priority_group": str(record.get("priority_group") or "").strip(),
                     "last_priority_applied_at": self._to_int(record.get("last_priority_applied_at"), 0),
+                    "discovery_injected_at": self._to_int(record.get("discovery_injected_at"), 0),
+                    "discovery_cooldown_days": max(0, self._to_int(record.get("discovery_cooldown_days"), 0)),
+                    "has_discovery_injected_at": 1 if "discovery_injected_at" in record else 0,
+                    "has_discovery_cooldown_days": 1 if "discovery_cooldown_days" in record else 0,
                     "created_at": now_ts,
                     "updated_at": now_ts,
                 }
@@ -454,10 +480,12 @@ class CredentialDB:
                 """
                 INSERT INTO credential_state (
                     panel_id, name, panel_name, priority_current, priority_desired,
-                    priority_group, last_priority_applied_at, created_at, updated_at
+                    priority_group, last_priority_applied_at, discovery_injected_at,
+                    discovery_cooldown_days, created_at, updated_at
                 ) VALUES (
                     :panel_id, :name, :panel_name, :priority_current, :priority_desired,
-                    :priority_group, :last_priority_applied_at, :created_at, :updated_at
+                    :priority_group, :last_priority_applied_at, :discovery_injected_at,
+                    :discovery_cooldown_days, :created_at, :updated_at
                 )
                 ON CONFLICT(panel_id, name) DO UPDATE SET
                     panel_name = CASE WHEN excluded.panel_name <> '' THEN excluded.panel_name ELSE credential_state.panel_name END,
@@ -468,6 +496,22 @@ class CredentialDB:
                         WHEN excluded.last_priority_applied_at > 0
                             THEN excluded.last_priority_applied_at
                         ELSE credential_state.last_priority_applied_at
+                    END,
+                    discovery_injected_at = CASE
+                        WHEN :has_discovery_injected_at = 1 THEN
+                            CASE
+                                WHEN excluded.discovery_injected_at > 0 AND credential_state.discovery_injected_at > 0
+                                    THEN credential_state.discovery_injected_at
+                                ELSE excluded.discovery_injected_at
+                            END
+                        ELSE credential_state.discovery_injected_at
+                    END,
+                    discovery_cooldown_days = CASE
+                        WHEN :has_discovery_cooldown_days = 1
+                            THEN excluded.discovery_cooldown_days
+                        WHEN :has_discovery_injected_at = 1 AND excluded.discovery_injected_at <= 0
+                            THEN 0
+                        ELSE credential_state.discovery_cooldown_days
                     END,
                     updated_at = excluded.updated_at
                 """,
@@ -649,6 +693,7 @@ class CredentialDB:
                        priority_current, priority_desired, priority_group,
                        first_seen_at, last_seen_at, last_state_sync_at,
                        last_401_check_at, last_quota_check_at, last_priority_applied_at,
+                       discovery_injected_at, discovery_cooldown_days,
                        created_at, updated_at
                 FROM credential_state
                 {where}
