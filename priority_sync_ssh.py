@@ -248,7 +248,13 @@ def apply_once(config_path: Path, cpamanager_base: str, only_panel: Optional[str
             if priority_only:
                 if not item.needs_priority_update:
                     continue
-            elif item.classification in {"reset_at_missing", "invalid_401"} and not item.needs_status_update:
+            elif item.classification == "invalid_401" and not item.needs_status_update:
+                continue
+            elif (
+                item.classification == "reset_at_missing"
+                and not bool(getattr(item, "discovery_injected", False))
+                and not item.needs_status_update
+            ):
                 continue
             source_path = original_root / item.name
             if not source_path.exists():
@@ -270,6 +276,9 @@ def apply_once(config_path: Path, cpamanager_base: str, only_panel: Optional[str
                     "account": item.account,
                     "classification": item.classification,
                     "priority_group": item.priority_group,
+                    "discovery_injected": bool(getattr(item, "discovery_injected", False)),
+                    "discovery_bucket": getattr(item, "discovery_bucket", ""),
+                    "discovery_slot": getattr(item, "discovery_slot", 0),
                     "reset_at": item.current_reset_at,
                     "priority_bias": item.priority_bias,
                     "current_disabled": item.current_disabled,

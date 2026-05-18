@@ -38,7 +38,7 @@ MANIFEST_VERSION = 1
 DATE_FMT = "%Y-%m-%d %H:%M"
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 DAY_BUCKETS = tuple(f"d{i}" for i in range(7))
-PRIORITY_GROUP_ORDER = list(DAY_BUCKETS) + ["reset_at_missing", "quota_exhausted", "invalid_401"]
+PRIORITY_GROUP_ORDER = list(DAY_BUCKETS) + ["reset_at_missing", "reset_at_missing_injected", "quota_exhausted", "invalid_401"]
 PRIORITY_GROUP_RANK = {group: index for index, group in enumerate(PRIORITY_GROUP_ORDER)}
 HEALTHY_DAY_BASE = 10_000_000
 HEALTHY_DAY_STEP = 100_000
@@ -47,6 +47,21 @@ RESET_MISSING_PRIORITY = HEALTHY_DAY_BASE - (len(DAY_BUCKETS) * HEALTHY_DAY_STEP
 QUOTA_PRIORITY = 1_000
 PRIORITY_DETAIL_MAX_OFFSET = HEALTHY_DAY_STEP - 1
 SECONDS_PER_DAY = 24 * 60 * 60
+# 健康账号按 reset/更新时间排序后，再按数量分轮询桶。
+# 目标是每个精确 priority 至少有一批账号一起分担火力，避免 CPA 因同优先级太少而反复打同一凭证。
+DEFAULT_PRIORITY_RESET_WINDOW_MINUTES = 240
+# 数量桶默认 50~100 个账号一档；总量小时自动收缩，总量大时最多按 100 个一档继续向后分桶。
+DEFAULT_PRIORITY_ADAPTIVE_ROTATION_ENABLED = True
+DEFAULT_PRIORITY_ROTATION_BUCKET_MIN_SIZE = 50
+DEFAULT_PRIORITY_ROTATION_BUCKET_MAX_SIZE = 100
+DEFAULT_PRIORITY_ROTATION_TARGET_BUCKETS = len(DAY_BUCKETS)
+# 发现层可直接参与数量分桶；仅在关闭 adaptive rotation 时才走旧的 D 桶尾部注入逻辑。
+DEFAULT_PRIORITY_DISCOVERY_INJECTION_ENABLED = True
+DEFAULT_PRIORITY_DISCOVERY_INJECTION_RATIO_PERCENT = 10
+DEFAULT_PRIORITY_DISCOVERY_INJECTION_MIN_PER_BUCKET = 50
+DEFAULT_PRIORITY_DISCOVERY_INJECTION_MAX_PER_BUCKET = 100
+DEFAULT_PRIORITY_DISCOVERY_INJECTION_SLOTS_PER_BUCKET = 1
+DEFAULT_PRIORITY_DISCOVERY_INJECTION_ROTATION_DAYS = 21
 
 
 class SyncError(RuntimeError):
@@ -75,10 +90,17 @@ class CredentialPlan:
     priority_group: str = ""
     row_key: str = ""
     priority_bias: int = 0
+    discovery_injected: bool = False
+    discovery_bucket: str = ""
+    discovery_slot: int = 0
+    first_seen_at: int = 0
+    last_seen_at: int = 0
+    updated_at: int = 0
+    last_priority_applied_at: int = 0
 
     @property
     def needs_priority_update(self) -> bool:
-        if self.classification in {"reset_at_missing", "invalid_401"}:
+        if self.classification == "invalid_401":
             return False
         return self.current_priority != self.desired_priority
 
@@ -205,6 +227,19 @@ def priority_group_from_value(value: Optional[int]) -> str:
     return ""
 
 
+def injected_bucket_from_priority(group: str, value: Optional[int]) -> str:
+    if str(group or "").strip() != "reset_at_missing":
+        return ""
+    try:
+        desired = int(value if value is not None else 0)
+    except Exception:
+        desired = 0
+    if desired <= RESET_MISSING_PRIORITY:
+        return ""
+    bucket = priority_group_from_value(desired)
+    return bucket if bucket in DAY_BUCKETS else ""
+
+
 def normalize_priority_biases(value) -> Dict[str, int]:
     if not isinstance(value, dict):
         return {}
@@ -242,6 +277,290 @@ def priority_offset_from_reset_at(reset_at: Optional[int]) -> int:
     )
     scaled = int((seconds_of_day * PRIORITY_DETAIL_MAX_OFFSET) / max(1, SECONDS_PER_DAY - 1))
     return max(0, min(PRIORITY_DETAIL_MAX_OFFSET, scaled))
+
+
+def normalize_priority_reset_window_minutes(value, default: int = DEFAULT_PRIORITY_RESET_WINDOW_MINUTES) -> int:
+    try:
+        minutes = int(value)
+    except Exception:
+        minutes = int(default)
+    if minutes <= 0:
+        minutes = int(default)
+    return max(1, min(24 * 60, minutes))
+
+
+def priority_windowed_offset_from_reset_at(reset_at: Optional[int], window_minutes: int = DEFAULT_PRIORITY_RESET_WINDOW_MINUTES) -> int:
+    if reset_at is None:
+        return 0
+    try:
+        target_dt = datetime.fromtimestamp(int(reset_at), SHANGHAI_TZ)
+    except Exception:
+        return 0
+    window_seconds = normalize_priority_reset_window_minutes(window_minutes) * 60
+    seconds_of_day = target_dt.hour * 3600 + target_dt.minute * 60 + target_dt.second
+    window_start = (seconds_of_day // max(60, window_seconds)) * max(60, window_seconds)
+    scaled = int((window_start * PRIORITY_DETAIL_MAX_OFFSET) / max(1, SECONDS_PER_DAY - 1))
+    return max(0, min(PRIORITY_DETAIL_MAX_OFFSET, scaled))
+
+
+def bool_config(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value in (None, ""):
+        return bool(default)
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def int_config(value, default: int, lo: Optional[int] = None, hi: Optional[int] = None) -> int:
+    try:
+        out = int(value)
+    except Exception:
+        out = int(default)
+    if lo is not None:
+        out = max(int(lo), out)
+    if hi is not None:
+        out = min(int(hi), out)
+    return out
+
+
+def normalize_priority_adaptive_rotation_config(config: dict) -> dict:
+    config = config or {}
+    min_size = int_config(
+        config.get("priority_rotation_bucket_min_size", config.get("rotation_bucket_min_size", config.get("min_size"))),
+        DEFAULT_PRIORITY_ROTATION_BUCKET_MIN_SIZE,
+        1,
+        10000,
+    )
+    max_size = int_config(
+        config.get("priority_rotation_bucket_max_size", config.get("rotation_bucket_max_size", config.get("max_size"))),
+        DEFAULT_PRIORITY_ROTATION_BUCKET_MAX_SIZE,
+        1,
+        10000,
+    )
+    if max_size < min_size:
+        max_size = min_size
+    return {
+        "enabled": bool_config(
+            config.get("priority_adaptive_rotation_enabled", config.get("adaptive_rotation_enabled", config.get("enabled"))),
+            DEFAULT_PRIORITY_ADAPTIVE_ROTATION_ENABLED,
+        ),
+        "min_size": min_size,
+        "max_size": max_size,
+        "target_buckets": int_config(
+            config.get("priority_rotation_target_buckets", config.get("rotation_target_buckets", config.get("target_buckets"))),
+            DEFAULT_PRIORITY_ROTATION_TARGET_BUCKETS,
+            1,
+            1000,
+        ),
+    }
+
+
+def priority_rotation_bucket_size(total: int, config: dict) -> int:
+    total = int_config(total, 0, 0, 10 ** 9)
+    if total <= 0:
+        return 0
+    bucket_count = priority_rotation_bucket_count(total, config)
+    if bucket_count <= 0:
+        return 0
+    return (total + bucket_count - 1) // bucket_count
+
+
+def priority_rotation_bucket_count(total: int, config: dict) -> int:
+    total = int_config(total, 0, 0, 10 ** 9)
+    if total <= 0:
+        return 0
+    cfg = normalize_priority_adaptive_rotation_config(config)
+    min_size = int(cfg["min_size"])
+    max_size = int(cfg["max_size"])
+    if total <= min_size:
+        return 1
+    min_bucket_count = (total + max_size - 1) // max_size
+    max_bucket_count = max(1, total // min_size)
+    target_count = min(int(cfg["target_buckets"]), max_bucket_count)
+    return max(min_bucket_count, target_count)
+
+
+def priority_rotation_group_for_index(bucket_index: int) -> str:
+    idx = int_config(bucket_index, 0, 0, 10 ** 9)
+    if idx < len(DAY_BUCKETS):
+        return DAY_BUCKETS[idx]
+    return DAY_BUCKETS[-1]
+
+
+def priority_rotation_priority_for_index(bucket_index: int) -> int:
+    idx = int_config(bucket_index, 0, 0, 10 ** 9)
+    if idx < len(DAY_BUCKETS):
+        return priority_for_group(DAY_BUCKETS[idx])
+    overflow = idx - (len(DAY_BUCKETS) - 1)
+    return max(RESET_MISSING_PRIORITY + 1, priority_for_group(DAY_BUCKETS[-1]) - overflow)
+
+
+def priority_rotation_sort_key(item: CredentialPlan) -> tuple:
+    candidates = [
+        int(ts)
+        for ts in (item.current_reset_at, item.primary_reset_at, item.individual_reset_at)
+        if ts is not None and int_config(ts, 0, 0, 10 ** 10) > 0
+    ]
+    sort_at = min(candidates) if candidates else 0
+    if sort_at <= 0:
+        sort_at = (
+            int_config(item.updated_at, 0, 0, 10 ** 10)
+            or int_config(item.last_seen_at, 0, 0, 10 ** 10)
+            or int_config(item.first_seen_at, 0, 0, 10 ** 10)
+        )
+    return (
+        sort_at if sort_at > 0 else 10 ** 10,
+        int_config(item.last_priority_applied_at, 0, 0, 10 ** 10),
+        str(item.name or ""),
+        str(item.account or ""),
+    )
+
+
+def apply_priority_adaptive_rotation(records: List[CredentialPlan], config: dict) -> dict:
+    cfg = normalize_priority_adaptive_rotation_config(config)
+    if not cfg["enabled"] or not records:
+        return {"enabled": bool(cfg["enabled"]), "bucket_size": 0, "bucket_count": 0, "healthy_known": 0}
+    healthy = [
+        item for item in records
+        if item.priority_group in DAY_BUCKETS
+        or (
+            item.priority_group == "reset_at_missing"
+            and item.classification == "reset_at_missing"
+            and not item.current_disabled
+            and not item.desired_disabled
+        )
+    ]
+    total = len(healthy)
+    bucket_size = priority_rotation_bucket_size(total, config)
+    bucket_count = priority_rotation_bucket_count(total, config)
+    if total <= 0 or bucket_size <= 0 or bucket_count <= 0:
+        return {"enabled": True, "bucket_size": 0, "bucket_count": 0, "healthy_known": total}
+    healthy.sort(key=priority_rotation_sort_key)
+    for index, item in enumerate(healthy):
+        bucket_index = min(bucket_count - 1, (index * bucket_count) // total)
+        group = priority_rotation_group_for_index(bucket_index)
+        if item.priority_group == "reset_at_missing":
+            item.discovery_injected = True
+            item.discovery_bucket = group
+            item.discovery_slot = 0
+        else:
+            item.priority_group = group
+        item.desired_priority = priority_rotation_priority_for_index(bucket_index)
+    return {
+        "enabled": True,
+        "bucket_size": bucket_size,
+        "bucket_count": bucket_count,
+        "healthy_known": total,
+    }
+
+
+def normalize_priority_discovery_injection_config(config: dict) -> dict:
+    config = config or {}
+    return {
+        "enabled": bool_config(
+            config.get("priority_discovery_injection_enabled", config.get("enabled")),
+            DEFAULT_PRIORITY_DISCOVERY_INJECTION_ENABLED,
+        ),
+        "ratio_percent": int_config(
+            config.get("priority_discovery_injection_ratio_percent", config.get("ratio_percent")),
+            DEFAULT_PRIORITY_DISCOVERY_INJECTION_RATIO_PERCENT,
+            0,
+            100,
+        ),
+        "min_per_bucket": int_config(
+            config.get("priority_discovery_injection_min_per_bucket", config.get("min_per_bucket")),
+            DEFAULT_PRIORITY_DISCOVERY_INJECTION_MIN_PER_BUCKET,
+            0,
+            1000,
+        ),
+        "max_per_bucket": int_config(
+            config.get("priority_discovery_injection_max_per_bucket", config.get("max_per_bucket")),
+            DEFAULT_PRIORITY_DISCOVERY_INJECTION_MAX_PER_BUCKET,
+            0,
+            1000,
+        ),
+        "slots_per_bucket": int_config(
+            config.get("priority_discovery_injection_slots_per_bucket", config.get("slots_per_bucket")),
+            DEFAULT_PRIORITY_DISCOVERY_INJECTION_SLOTS_PER_BUCKET,
+            1,
+            16,
+        ),
+        "rotation_days": int_config(
+            config.get("priority_discovery_injection_rotation_days", config.get("rotation_days")),
+            DEFAULT_PRIORITY_DISCOVERY_INJECTION_ROTATION_DAYS,
+            1,
+            365,
+        ),
+    }
+
+
+def priority_discovery_hash(panel_id: str, name: str, account: str = "") -> int:
+    raw = f"{str(panel_id or '').strip()}\n{str(name or '').strip()}\n{str(account or '').strip()}".encode("utf-8")
+    return int.from_bytes(hashlib.sha256(raw).digest()[:8], "big", signed=False)
+
+
+def priority_discovery_slot_priority(bucket: str, slot_index: int = 0, slots_per_bucket: int = DEFAULT_PRIORITY_DISCOVERY_INJECTION_SLOTS_PER_BUCKET) -> int:
+    if bucket not in DAY_BUCKETS:
+        return RESET_MISSING_PRIORITY
+    slots = int_config(slots_per_bucket, DEFAULT_PRIORITY_DISCOVERY_INJECTION_SLOTS_PER_BUCKET, 1, 16)
+    slot = int_config(slot_index, 0, 0, slots - 1)
+    next_floor = HEALTHY_DAY_BASE - ((DAY_BUCKETS.index(bucket) + 1) * HEALTHY_DAY_STEP)
+    return int(next_floor + max(1, slots - slot))
+
+
+def apply_priority_discovery_injection(records: List[CredentialPlan], config: dict) -> dict:
+    cfg = normalize_priority_discovery_injection_config(config)
+    if not cfg["enabled"] or cfg["max_per_bucket"] <= 0 or not records:
+        return {"enabled": bool(cfg["enabled"]), "injected": 0, "by_bucket": {}}
+
+    known_counts = {bucket: 0 for bucket in DAY_BUCKETS}
+    known_total = 0
+    candidates: List[Tuple[int, CredentialPlan]] = []
+    for item in records:
+        if item.priority_group in known_counts:
+            known_counts[item.priority_group] += 1
+            known_total += 1
+            continue
+        if item.priority_group != "reset_at_missing":
+            continue
+        if item.classification != "reset_at_missing" or item.current_disabled or item.desired_disabled:
+            continue
+        digest = priority_discovery_hash(item.panel_id, item.name, item.account)
+        candidates.append((digest, item))
+
+    injected = 0
+    by_bucket = {bucket: 0 for bucket in DAY_BUCKETS}
+    if not candidates:
+        return {"enabled": True, "injected": 0, "by_bucket": by_bucket}
+
+    ratio_cap = (known_total * int(cfg["ratio_percent"]) + 99) // 100 if known_total > 0 else 0
+    rotation_cap = (len(candidates) + int(cfg["rotation_days"]) - 1) // int(cfg["rotation_days"])
+    peer_bucket_size = priority_rotation_bucket_size(max(known_total + len(candidates), len(candidates)), config)
+    if peer_bucket_size <= 0:
+        peer_bucket_size = max(1, int(cfg["min_per_bucket"]) or len(candidates))
+    cap = max(int(cfg["min_per_bucket"]), ratio_cap, rotation_cap, peer_bucket_size)
+    cap = min(int(cfg["max_per_bucket"]), cap, len(candidates))
+    if cap < len(candidates) and cap > peer_bucket_size and peer_bucket_size > 0:
+        cap = max(peer_bucket_size, (cap // peer_bucket_size) * peer_bucket_size)
+    if cap <= 0:
+        return {"enabled": True, "injected": 0, "by_bucket": by_bucket}
+
+    # CLI plan has no reliable last-applied timestamp; stable hash keeps distribution deterministic.
+    candidates.sort(key=lambda x: x[0])
+    known_bucket_count = (known_total + peer_bucket_size - 1) // peer_bucket_size if known_total > 0 else 0
+    slots = int(cfg["slots_per_bucket"])
+    for index, (digest, item) in enumerate(candidates[:cap]):
+        discovery_block = index // max(1, peer_bucket_size)
+        target_index = discovery_block if known_bucket_count <= 0 else min(discovery_block, max(0, known_bucket_count - 1))
+        bucket = priority_rotation_group_for_index(target_index)
+        slot = 0 if slots <= 1 else digest % slots
+        item.desired_priority = priority_discovery_slot_priority(bucket, slot, slots)
+        item.discovery_injected = True
+        item.discovery_bucket = bucket
+        item.discovery_slot = int(slot)
+        injected += 1
+        by_bucket[bucket] = int(by_bucket.get(bucket) or 0) + 1
+    return {"enabled": True, "injected": injected, "by_bucket": by_bucket}
 
 
 def priority_scale_offset(raw_offset: int, max_offset: int) -> int:
@@ -330,7 +649,10 @@ def format_reset_day(reset_at: Optional[int]) -> Optional[str]:
 def collect_priority_group_counts(records: List[CredentialPlan]) -> Dict[str, int]:
     counts = empty_priority_group_counts()
     for item in records:
-        group = item.priority_group or ""
+        injected_bucket = injected_bucket_from_priority(item.priority_group or "", item.desired_priority)
+        if injected_bucket:
+            counts["reset_at_missing_injected"] += 1
+        group = injected_bucket or item.priority_group or ""
         if group in counts:
             counts[group] += 1
     return counts
@@ -338,7 +660,8 @@ def collect_priority_group_counts(records: List[CredentialPlan]) -> Dict[str, in
 
 def format_priority_group_counts(counts: dict) -> str:
     parts = [f"{bucket.upper()}={int(counts.get(bucket) or 0)}" for bucket in DAY_BUCKETS]
-    parts.append(f"缺重置={int(counts.get('reset_at_missing') or 0)}")
+    parts.append(f"待发现={int(counts.get('reset_at_missing') or 0)}")
+    parts.append(f"发现入轮询={int(counts.get('reset_at_missing_injected') or 0)}")
     parts.append(f"额度耗尽={int(counts.get('quota_exhausted') or 0)}")
     parts.append(f"401={int(counts.get('invalid_401') or 0)}")
     return " ".join(parts)
@@ -557,8 +880,9 @@ def classify_rows(rows: List[dict], review_401: Dict[Tuple[str, str], dict], dis
     return out
 
 
-def assign_priorities(records: List[CredentialPlan]) -> None:
+def assign_priorities(records: List[CredentialPlan], priority_reset_window_minutes: int = DEFAULT_PRIORITY_RESET_WINDOW_MINUTES) -> None:
     now_dt = datetime.now(SHANGHAI_TZ)
+    priority_reset_window_minutes = normalize_priority_reset_window_minutes(priority_reset_window_minutes)
     for item in records:
         tier = credential_membership_tier(item.name, item.account, item.reason)
         if tier == "team":
@@ -574,7 +898,11 @@ def assign_priorities(records: List[CredentialPlan]) -> None:
         else:
             item.priority_group = "invalid_401"
         if item.priority_group in DAY_BUCKETS:
-            item.desired_priority = priority_for_group(item.priority_group) - healthy_priority_offset(item)
+            # 同一天内按粗时间窗口分 priority：窗口内同优先级，窗口间仍有先后。
+            # 这样 03:30 和 03:31 这类相近 reset 会一起轮询，但 00:xx / 12:xx / 23:xx 仍可区分。
+            offset = priority_windowed_offset_from_reset_at(item.current_reset_at, priority_reset_window_minutes)
+            offset = max(0, min(PRIORITY_DETAIL_MAX_OFFSET, offset - int(item.priority_bias or 0)))
+            item.desired_priority = priority_for_group(item.priority_group) - offset
         else:
             item.desired_priority = detailed_priority_for_group(
                 item.priority_group,
@@ -597,17 +925,50 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
     disabled_reasons = load_disabled_reasons(DATA_DIR / "disabled_reasons.json")
 
     root_priority_biases = normalize_priority_biases(config.get("priority_biases"))
+    root_priority_reset_window_minutes = normalize_priority_reset_window_minutes(
+        config.get("priority_reset_window_minutes")
+    )
+    root_adaptive_rotation = normalize_priority_adaptive_rotation_config(config)
+    root_discovery_injection = normalize_priority_discovery_injection_config(config)
     panel_defs = {}
     for panel in (config.get("panels") or []):
         panel_id = str(panel.get("id") or "").strip()
         if panel_id:
             panel_priority_biases = dict(root_priority_biases)
             panel_priority_biases.update(normalize_priority_biases(panel.get("priority_biases")))
+            panel_adaptive_rotation = dict(root_adaptive_rotation)
+            for raw_key, short_key in (
+                ("priority_adaptive_rotation_enabled", "enabled"),
+                ("priority_rotation_bucket_min_size", "min_size"),
+                ("priority_rotation_bucket_max_size", "max_size"),
+                ("priority_rotation_target_buckets", "target_buckets"),
+            ):
+                if raw_key in panel:
+                    panel_adaptive_rotation[short_key] = panel.get(raw_key)
+            panel_adaptive_rotation = normalize_priority_adaptive_rotation_config(panel_adaptive_rotation)
+            panel_discovery_injection = dict(root_discovery_injection)
+            for raw_key, short_key in (
+                ("priority_discovery_injection_enabled", "enabled"),
+                ("priority_discovery_injection_ratio_percent", "ratio_percent"),
+                ("priority_discovery_injection_min_per_bucket", "min_per_bucket"),
+                ("priority_discovery_injection_max_per_bucket", "max_per_bucket"),
+                ("priority_discovery_injection_slots_per_bucket", "slots_per_bucket"),
+                ("priority_discovery_injection_rotation_days", "rotation_days"),
+            ):
+                if raw_key in panel:
+                    panel_discovery_injection[short_key] = panel.get(raw_key)
+            panel_discovery_injection = normalize_priority_discovery_injection_config(panel_discovery_injection)
             panel_defs[panel_id] = {
                 "name": str(panel.get("name") or panel_id).strip(),
                 "base_url": str(panel.get("base_url") or "").strip(),
                 "token": str(panel.get("token") or panel.get("cpa_password") or "").strip(),
                 "priority_biases": panel_priority_biases,
+                "priority_reset_window_minutes": normalize_priority_reset_window_minutes(
+                    panel.get("priority_reset_window_minutes"),
+                    default=root_priority_reset_window_minutes,
+                ),
+                "priority_adaptive_rotation": panel_adaptive_rotation,
+                "priority_discovery_injection": panel_discovery_injection,
             }
 
     panel_clients = {
@@ -623,6 +984,17 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
                 continue
             remote_auths[(panel_id, name)] = auth
 
+    local_state_maps: Dict[str, Dict[str, dict]] = {}
+    try:
+        local_db = CredentialDB(credential_db_path(CONFIG_PATH))
+        try:
+            for panel_id in panel_defs:
+                local_state_maps[panel_id] = local_db.state_map(panel_id)
+        finally:
+            local_db.close()
+    except Exception:
+        local_state_maps = {}
+
     plans_by_panel: Dict[str, List[CredentialPlan]] = defaultdict(list)
     for row in rows:
         panel_id = str(row.get("panel_id") or "").strip()
@@ -632,6 +1004,7 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
         remote = remote_auths.get((panel_id, name))
         if remote is None:
             continue
+        local_row = (local_state_maps.get(panel_id) or {}).get(name) or {}
         classification, reset_at, reason = classify_row(row, review_401, disabled_reasons)
         current_disabled = bool(remote.get("disabled"))
         desired_disabled = classification == "invalid_401"
@@ -668,13 +1041,37 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
                 priority_group="",
                 row_key=str(row.get("row_key") or "").strip(),
                 priority_bias=priority_bias,
+                first_seen_at=int_config(local_row.get("first_seen_at"), 0, 0, 10 ** 10),
+                last_seen_at=int_config(local_row.get("last_seen_at"), 0, 0, 10 ** 10),
+                updated_at=int_config(local_row.get("updated_at") or local_row.get("last_state_sync_at"), 0, 0, 10 ** 10),
+                last_priority_applied_at=int_config(local_row.get("last_priority_applied_at"), 0, 0, 10 ** 10),
             )
         )
 
     final_plans: List[CredentialPlan] = []
     summary = {}
     for panel_id, records in plans_by_panel.items():
-        assign_priorities(records)
+        assign_priorities(
+            records,
+            priority_reset_window_minutes=panel_defs[panel_id].get("priority_reset_window_minutes") or root_priority_reset_window_minutes,
+        )
+        rotation_config = panel_defs[panel_id].get("priority_adaptive_rotation") or root_adaptive_rotation
+        rotation_summary = apply_priority_adaptive_rotation(records, rotation_config)
+        if bool((rotation_summary or {}).get("enabled")):
+            by_bucket = {bucket: 0 for bucket in DAY_BUCKETS}
+            for item in records:
+                if bool(item.discovery_injected) and item.discovery_bucket in by_bucket:
+                    by_bucket[item.discovery_bucket] += 1
+            discovery_summary = {
+                "enabled": True,
+                "injected": sum(by_bucket.values()),
+                "by_bucket": by_bucket,
+            }
+        else:
+            discovery_summary = apply_priority_discovery_injection(
+                records,
+                panel_defs[panel_id].get("priority_discovery_injection") or root_discovery_injection,
+            )
         group_counts = collect_priority_group_counts(records)
         summary[panel_id] = {
             "panel_name": panel_defs[panel_id]["name"],
@@ -683,6 +1080,10 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
             "reset_at_missing": sum(1 for item in records if item.classification == "reset_at_missing"),
             "quota_exhausted": sum(1 for item in records if item.classification == "quota_exhausted"),
             "invalid_401": sum(1 for item in records if item.classification == "invalid_401"),
+            "rotation_bucket_size": int((rotation_summary or {}).get("bucket_size") or 0),
+            "rotation_bucket_count": int((rotation_summary or {}).get("bucket_count") or 0),
+            "discovery_injected": int(discovery_summary.get("injected") or 0),
+            "discovery_injected_by_bucket": discovery_summary.get("by_bucket") or {},
             "priority_groups": group_counts,
         }
         final_plans.extend(records)
@@ -704,7 +1105,7 @@ def sync_priority_plan_to_db(config_path: Path, plan: List[CredentialPlan], appl
         payload = []
         for item in plan:
             current_priority = item.current_priority
-            if applied and item.classification not in {"reset_at_missing", "invalid_401"}:
+            if applied and item.classification != "invalid_401":
                 current_priority = item.desired_priority
             payload.append(
                 {
@@ -714,7 +1115,7 @@ def sync_priority_plan_to_db(config_path: Path, plan: List[CredentialPlan], appl
                     "priority_current": current_priority,
                     "priority_desired": item.desired_priority,
                     "priority_group": item.priority_group,
-                    "last_priority_applied_at": applied_at if applied and item.classification not in {"reset_at_missing", "invalid_401"} else None,
+                    "last_priority_applied_at": applied_at if applied and item.classification != "invalid_401" else None,
                 }
             )
         db.update_priority_records(payload, applied_at=applied_at)
@@ -780,6 +1181,9 @@ def apply_plan(config: dict, cpamanager_base: str, plan: List[CredentialPlan], o
                     "account": item.account,
                     "classification": item.classification,
                     "priority_group": item.priority_group,
+                    "discovery_injected": bool(item.discovery_injected),
+                    "discovery_bucket": item.discovery_bucket,
+                    "discovery_slot": item.discovery_slot,
                     "reset_at": item.current_reset_at,
                     "priority_bias": item.priority_bias,
                     "reason": item.reason,
@@ -860,6 +1264,9 @@ def print_plan(plan: List[CredentialPlan], summary: dict, only_panel: Optional[s
                 "name": item.name,
                 "classification": item.classification,
                 "priority_group": item.priority_group,
+                "discovery_injected": bool(item.discovery_injected),
+                "discovery_bucket": item.discovery_bucket,
+                "discovery_slot": item.discovery_slot,
                 "current_disabled": item.current_disabled,
                 "desired_disabled": item.desired_disabled,
                 "current_priority": item.current_priority,
@@ -919,6 +1326,7 @@ def summarize_changes(plan: List[CredentialPlan]) -> dict:
         "reset_at_missing": sum(1 for item in plan if item.classification == "reset_at_missing"),
         "quota_exhausted": sum(1 for item in plan if item.classification == "quota_exhausted"),
         "disabled_401": sum(1 for item in plan if item.classification == "invalid_401"),
+        "discovery_injected": sum(1 for item in plan if item.discovery_injected),
         "priority_groups": group_counts,
     }
 
@@ -1096,7 +1504,7 @@ def fill_current_priorities(config: dict, plan: List[CredentialPlan], only_panel
             str(panel.get("token") or panel.get("cpa_password") or "").strip(),
         )
         for item in grouped.get(panel_id, []):
-            if item.classification in {"reset_at_missing", "invalid_401"}:
+            if item.classification == "invalid_401":
                 continue
             try:
                 raw_text = client.download_auth_file(item.name)

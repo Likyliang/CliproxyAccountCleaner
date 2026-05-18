@@ -647,7 +647,9 @@ class CredentialDB:
                        check_error, disabled_reason_source, disabled_reason_kind, disabled_reason_label,
                        disabled_reason_detail, disabled_at,
                        priority_current, priority_desired, priority_group,
-                       last_state_sync_at, last_401_check_at, last_quota_check_at, last_priority_applied_at
+                       first_seen_at, last_seen_at, last_state_sync_at,
+                       last_401_check_at, last_quota_check_at, last_priority_applied_at,
+                       created_at, updated_at
                 FROM credential_state
                 {where}
                 """,

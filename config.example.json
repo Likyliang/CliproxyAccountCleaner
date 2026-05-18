@@ -35,7 +35,11 @@
   "auto_enabled": false,
   "auto_interval_minutes": 120,
   "auto_action_401": "停用",
-  "auto_401_actionable_reason_kinds": ["token_expired", "invalid_session", "deactivated"],
+  "auto_401_actionable_reason_kinds": [
+    "token_expired",
+    "invalid_session",
+    "deactivated"
+  ],
   "auto_401_unknown_threshold": 2,
   "auto_action_quota": "关闭",
   "auto_keep_active_count": 0,
@@ -50,5 +54,22 @@
   "primary_quota_threshold": 99,
   "web_login_username": "",
   "web_login_password": "",
-  "web_totp_secret": ""
+  "web_totp_secret": "",
+  "priority_reset_window_minutes": 240,
+  "priority_discovery_injection_enabled": true,
+  "priority_discovery_injection_ratio_percent": 10,
+  "priority_discovery_injection_min_per_bucket": 50,
+  "priority_discovery_injection_max_per_bucket": 100,
+  "priority_discovery_injection_slots_per_bucket": 1,
+  "priority_discovery_injection_rotation_days": 21,
+  "auto_big_patrol_enabled": false,
+  "auto_problem_credentials_interval_minutes": 5,
+  "auto_401_patrol_enabled": false,
+  "auto_priority_sync_enabled": true,
+  "auto_priority_sync_hour": 4,
+  "auto_priority_sync_minute": 10,
+  "priority_adaptive_rotation_enabled": true,
+  "priority_rotation_bucket_min_size": 50,
+  "priority_rotation_bucket_max_size": 100,
+  "priority_rotation_target_buckets": 7
 }

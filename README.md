@@ -33,6 +33,8 @@
 - 额度耗尽账号可自动关闭、删除或仅标记
 - 支持活跃账号目标数
 - 活跃数不足时优先从备用池补齐，可选继续扫描已关闭账号
+- 健康凭证按优先级自适应分桶轮询，避免同一凭证被 CPA 反复命中
+- 待发现凭证可安全进入健康分桶分担流量，同时保留“发现层”统计
 
 ### 运行与部署
 
@@ -47,6 +49,9 @@
 CliproxyAccountCleaner.py      主入口，默认启动 Web 模式
 CliproxyAccountCleaner_cli.py  CLI 交互模式
 cliproxy_web_mode.py           Web 端逻辑
+credential_db.py               本地凭证状态库
+priority_sync.py               优先级计划与管理端同步
+priority_sync_ssh.py           SSH 快速优先级同步
 config.example.json            配置模板
 Dockerfile
 docker-compose.yml
@@ -184,6 +189,13 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `web_login_username`
 - `web_login_password`
 - `web_totp_secret`
+- `priority_adaptive_rotation_enabled`
+- `priority_rotation_bucket_min_size`
+- `priority_rotation_bucket_max_size`
+- `priority_rotation_target_buckets`
+- `priority_discovery_injection_enabled`
+- `priority_discovery_injection_min_per_bucket`
+- `priority_discovery_injection_max_per_bucket`
 
 示例：
 
@@ -228,7 +240,14 @@ CLI 版适合服务器或 SSH 环境，支持：
   "standby_output": "standby_accounts.json",
   "web_login_username": "",
   "web_login_password": "",
-  "web_totp_secret": ""
+  "web_totp_secret": "",
+  "priority_adaptive_rotation_enabled": true,
+  "priority_rotation_bucket_min_size": 50,
+  "priority_rotation_bucket_max_size": 100,
+  "priority_rotation_target_buckets": 7,
+  "priority_discovery_injection_enabled": true,
+  "priority_discovery_injection_min_per_bucket": 50,
+  "priority_discovery_injection_max_per_bucket": 100
 }
 ```
 
@@ -243,6 +262,51 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `web_totp_secret` 留空时表示不启用二步验证；填写后，登录时除账号密码外还必须输入 6 位验证器动态码
 - `web_totp_secret` 使用 Base32 共享密钥，兼容 Google Authenticator、Microsoft Authenticator、1Password 等常见 TOTP 应用
 - Web 界面会兼容旧配置，不要求你手动迁移已有文件
+
+## CPA 优先级与分桶策略
+
+本项目会把本地状态库中的健康凭证同步到 CPA auth-file 的 `priority` 字段。CPA 通常会优先选择高 `priority` 的凭证；如果同一优先级下账号过少，就容易出现少数凭证被反复命中的问题。当前策略的目标是：**让同一精确优先级尽量有一批账号一起分担流量**。
+
+核心规则：
+
+- 401 凭证不参与轮询；额度耗尽凭证沉到低优先级层。
+- 健康凭证包含两类：
+  - 已知 `reset_at` 的健康凭证；
+  - 缺少 `reset_at`、但未停用、非备用、非 401、非额度耗尽的待发现凭证。
+- 健康凭证会按 `reset_at`、本地更新时间、最后看到时间排序。
+- 排序后按数量分桶，每个精确 `priority` 默认约 50～100 个凭证。
+- 健康总量较小时自动收缩桶数量；总量较大时允许超过 7 桶，但仍尽量保证每桶不超过 100 个。
+- 待发现凭证会直接参与健康分桶，但仍保留原始 `priority_group=reset_at_missing`，Web 统计中会显示为“发现-D0 / 发现-D1 …”，便于后续识别与恢复。
+
+默认配置：
+
+```json
+{
+  "priority_adaptive_rotation_enabled": true,
+  "priority_rotation_bucket_min_size": 50,
+  "priority_rotation_bucket_max_size": 100,
+  "priority_rotation_target_buckets": 7,
+  "priority_discovery_injection_enabled": true,
+  "priority_discovery_injection_min_per_bucket": 50,
+  "priority_discovery_injection_max_per_bucket": 100,
+  "priority_discovery_injection_slots_per_bucket": 1
+}
+```
+
+字段说明：
+
+- `priority_adaptive_rotation_enabled`：启用健康凭证自适应数量分桶。建议保持开启。
+- `priority_rotation_bucket_min_size`：希望每个轮询桶至少承载多少健康凭证，默认 `50`。
+- `priority_rotation_bucket_max_size`：希望每个轮询桶最多承载多少健康凭证，默认 `100`。
+- `priority_rotation_target_buckets`：健康总量合适时优先切成多少个前置桶，默认 `7`，对应 D0～D6。
+- `priority_discovery_injection_*`：兼容旧的发现层注入参数；当自适应分桶开启时，健康待发现凭证已经直接参与分桶，这组参数主要作为关闭自适应分桶后的 fallback。
+
+同步方式：
+
+- Web 自动调度会按 `auto_priority_sync_enabled` / `auto_priority_sync_hour` / `auto_priority_sync_minute` 每日同步优先级。
+- `priority_sync.py plan` 可生成同步计划并写入本地状态库。
+- `priority_sync.py apply --yes` 通过 CPA 管理端 API 写回 auth-file priority。
+- `priority_sync_ssh.py apply --yes --priority-only` 可在配置了服务器 SSH 信息时快速写回远端 auth-file。
 
 ## 二步验证配置
 
