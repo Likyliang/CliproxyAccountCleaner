@@ -26,16 +26,17 @@
 - 加入备用池
 - 备用转活跃（检测后再开启）
 
-### 自动巡检
+### 自动调度
 
-- 按间隔自动执行联合检测
+- 默认采用低风险自动调度：大巡检/主动 401 巡检默认关闭，保留手动入口
+- 周期性读取 CPA 自己标记的“有问题凭证”，避免主动扫前沿窗口
 - 401 账号可自动停用、删除或仅标记
 - 额度耗尽账号可自动关闭、删除或仅标记
-- 支持活跃账号目标数
-- 活跃数不足时优先从备用池补齐，可选继续扫描已关闭账号
+- 已知 `reset_at` 的额度低层账号到点后才小范围恢复检查
 - 健康凭证按优先级自适应分桶轮询，避免同一凭证被 CPA 反复命中
 - 待发现凭证可安全进入健康分桶分担流量，同时保留“发现层”统计
 - 已入桶但仍无 `reset_at` 的待发现凭证会逐日降温后移，并可在 Web 中单独筛选
+- 发现层缺 `reset_at` 凭证可按低频、小批量、单线程“慢探测”补齐 reset 时间，避免大规模扫号
 
 ### 运行与部署
 
@@ -200,6 +201,13 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `priority_discovery_cooldown_enabled`
 - `priority_discovery_cooldown_after_hours`
 - `priority_discovery_cooldown_max_days`
+- `auto_discovery_quota_probe_enabled`
+- `auto_discovery_quota_probe_interval_minutes`
+- `auto_discovery_quota_probe_limit`
+- `auto_discovery_quota_probe_workers`
+- `auto_discovery_quota_probe_min_age_hours`
+- `auto_discovery_quota_probe_retry_hours`
+- `auto_discovery_quota_probe_min_cooldown_days`
 
 示例：
 
@@ -254,7 +262,14 @@ CLI 版适合服务器或 SSH 环境，支持：
   "priority_discovery_injection_max_per_bucket": 100,
   "priority_discovery_cooldown_enabled": true,
   "priority_discovery_cooldown_after_hours": 24,
-  "priority_discovery_cooldown_max_days": 6
+  "priority_discovery_cooldown_max_days": 6,
+  "auto_discovery_quota_probe_enabled": true,
+  "auto_discovery_quota_probe_interval_minutes": 720,
+  "auto_discovery_quota_probe_limit": 5,
+  "auto_discovery_quota_probe_workers": 1,
+  "auto_discovery_quota_probe_min_age_hours": 24,
+  "auto_discovery_quota_probe_retry_hours": 72,
+  "auto_discovery_quota_probe_min_cooldown_days": 1
 }
 ```
 
@@ -285,6 +300,7 @@ CLI 版适合服务器或 SSH 环境，支持：
 - 健康总量较小时自动收缩桶数量；总量较大时允许超过 7 桶，但仍尽量保证每桶不超过 100 个。
 - 待发现凭证会直接参与健康分桶，但仍保留原始 `priority_group=reset_at_missing`，Web 统计中会显示为“发现-D0 / 发现-D1 …”，便于后续识别与恢复。
 - 待发现凭证第一次进入 D 桶时会记录入桶时间；如果之后仍没有拿到 `reset_at`，默认每 24 小时后移一档（例如 D0 -> D1 -> D2 …，最多 6 天），避免它长期停留在前排被反复命中。
+- 对已入 D 桶但仍无 `reset_at` 的待发现凭证，自动调度会做“慢探测”：默认每 12 小时每面板只取 5 个，单线程查询额度；每个账号默认至少隔 72 小时才会再次探测，避免反复打同一凭证。
 - Web 账号列表的“状态筛选”提供“发现入轮询”和“发现冷却/后移”，用于快速查看已经参与轮询、以及已经触发逐日降温的待发现凭证。
 
 默认配置：
@@ -301,7 +317,14 @@ CLI 版适合服务器或 SSH 环境，支持：
   "priority_discovery_injection_slots_per_bucket": 1,
   "priority_discovery_cooldown_enabled": true,
   "priority_discovery_cooldown_after_hours": 24,
-  "priority_discovery_cooldown_max_days": 6
+  "priority_discovery_cooldown_max_days": 6,
+  "auto_discovery_quota_probe_enabled": true,
+  "auto_discovery_quota_probe_interval_minutes": 720,
+  "auto_discovery_quota_probe_limit": 5,
+  "auto_discovery_quota_probe_workers": 1,
+  "auto_discovery_quota_probe_min_age_hours": 24,
+  "auto_discovery_quota_probe_retry_hours": 72,
+  "auto_discovery_quota_probe_min_cooldown_days": 1
 }
 ```
 
@@ -315,6 +338,13 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `priority_discovery_cooldown_enabled`：启用待发现凭证逐日降温，默认开启。
 - `priority_discovery_cooldown_after_hours`：待发现凭证入 D 桶后仍无 `reset_at`，每隔多少小时后移一档，默认 `24`。
 - `priority_discovery_cooldown_max_days`：最多后移多少档，默认 `6`，对应从 D0 逐日退到 D6。
+- `auto_discovery_quota_probe_enabled`：启用发现层缺 `reset_at` 慢探测，默认开启。
+- `auto_discovery_quota_probe_interval_minutes`：慢探测自动任务间隔，默认 `720` 分钟（12 小时）。
+- `auto_discovery_quota_probe_limit`：每次每面板最多探测多少个候选，默认 `5`。
+- `auto_discovery_quota_probe_workers`：慢探测并发，默认 `1`，建议保持单线程。
+- `auto_discovery_quota_probe_min_age_hours`：入 D 桶至少多久后才允许慢探测，默认 `24` 小时。
+- `auto_discovery_quota_probe_retry_hours`：同一账号探测后仍无 `reset_at`，至少间隔多久才允许再探，默认 `72` 小时。
+- `auto_discovery_quota_probe_min_cooldown_days`：只探测已逐日降温到指定天数的发现层账号，默认 `1`，即至少从 D0 后移过一次。
 
 同步方式：
 
@@ -374,20 +404,22 @@ GUI、CLI、Web 共用以下行为：
 - `auto_keep_active_count`：活跃账号目标数，`<= 0` 视为不限制
 - `auto_allow_scan_closed`：备用池不足时，是否允许从已关闭账号补位
 - `auto_recover_quota_reset`：当额度耗尽账号记录了 `reset_at`，并且自动巡检处于等待阶段时，是否在重置时间到点后自动尝试恢复
+- `auto_discovery_quota_probe_*`：发现层缺 `reset_at` 慢探测参数；默认 12 小时一次、每面板 5 个、单线程、单账号 72 小时冷却
 
 补充说明：
 
 - 在多面板 Web 模式下，上述自动巡检参数默认对每个面板分别生效
 - 如果某个面板项里单独填了这些自动巡检字段，则该面板优先使用自己的值
 - 自动恢复不会高频轮询整池账号，而是只盯住已知的 `reset_at` 时间点，在到点后约 1 分钟尝试恢复；失败账号会退避一段时间后再试
+- 发现层慢探测不会全量扫账号池，只从“已入 D 桶、仍缺 `reset_at`、未 401、未额度低层、非备用、未停用、已冷却”的账号中小批量抽取。
 
-巡检核心流程：
+Web 自动调度核心流程：
 
-1. 刷新账号并执行联合检测
-2. 按策略处理 401 / 额度异常账号
-3. 活跃账号超出目标时回收
-4. 活跃账号不足时优先从备用池补齐，再按配置决定是否扫描已关闭账号
-5. 等待下一轮巡检期间，如果开启了 `auto_recover_quota_reset`，系统会在额度重置时间到点后自动尝试恢复对应已关闭账号
+1. 默认不主动执行大规模联合检测；大巡检和主动 401 巡检默认关闭，仅保留手动入口。
+2. 高频小任务只读取 CPA 自己标记的“有问题凭证”，按策略处理 401 / 额度异常。
+3. 已知 `reset_at` 的额度低层账号到点后，才执行小范围恢复检查。
+4. 发现层缺 `reset_at` 账号只按慢探测参数小批量查询额度，目标是补齐 reset 时间。
+5. 每日执行一次 priority-only 同步，把数量分桶、发现层降温和额度低层状态写回 CPA。
 
 ## Docker 部署
 

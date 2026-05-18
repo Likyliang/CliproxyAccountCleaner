@@ -841,3 +841,89 @@ class CredentialDB:
                 (panel_id, grace_seconds, now_ts, limit),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def discovery_quota_probe_candidates(
+        self,
+        panel_id: str,
+        *,
+        now_ts: Optional[int] = None,
+        min_age_seconds: int = 24 * 60 * 60,
+        retry_after_seconds: int = 72 * 60 * 60,
+        min_cooldown_days: int = 1,
+        credential_type: str = "",
+        provider: str = "",
+        limit: int = 5,
+    ) -> List[dict]:
+        """Return a small, low-risk batch of discovery-layer credentials missing reset_at.
+
+        These credentials have already been injected into D buckets (priority_desired
+        is above the reset_at_missing baseline) but still lack reset timing.  The caller
+        should query quota very slowly to discover reset_at, not sweep the whole pool.
+        """
+        panel_id = str(panel_id or "").strip()
+        now_ts = self._to_int(now_ts, int(time.time()))
+        min_age_seconds = max(0, self._to_int(min_age_seconds, 24 * 60 * 60))
+        retry_after_seconds = max(0, self._to_int(retry_after_seconds, 72 * 60 * 60))
+        min_cooldown_days = max(0, self._to_int(min_cooldown_days, 1))
+        credential_type = str(credential_type or "").strip().lower()
+        provider = str(provider or "").strip().lower()
+        limit = max(1, int(limit or 5))
+        if not panel_id:
+            return []
+        args: List[object] = [
+            panel_id,
+            DISCOVERY_RESET_MISSING_PRIORITY,
+            now_ts - min_age_seconds,
+            now_ts - retry_after_seconds,
+            min_cooldown_days,
+            min_cooldown_days,
+            now_ts - (min_cooldown_days * 24 * 60 * 60),
+        ]
+        type_clause = ""
+        if credential_type:
+            type_clause = " AND lower(credential_type) = ?"
+            args.append(credential_type)
+        provider_clause = ""
+        if provider:
+            provider_clause = " AND lower(provider) = ?"
+            args.append(provider)
+        args.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT panel_id, name, account, provider, credential_type,
+                       priority_group, priority_desired, priority_current,
+                       reset_at, primary_reset_at, individual_reset_at,
+                       discovery_injected_at, discovery_cooldown_days,
+                       last_quota_check_at, updated_at
+                FROM credential_state
+                WHERE panel_id = ?
+                  AND present_remote = 1
+                  AND enabled = 1
+                  AND standby = 0
+                  AND invalid_401 = 0
+                  AND quota_exhausted = 0
+                  AND priority_group = 'reset_at_missing'
+                  AND priority_desired IS NOT NULL
+                  AND priority_desired > ?
+                  AND COALESCE(reset_at, 0) <= 0
+                  AND COALESCE(primary_reset_at, 0) <= 0
+                  AND COALESCE(individual_reset_at, 0) <= 0
+                  AND COALESCE(discovery_injected_at, 0) > 0
+                  AND COALESCE(discovery_injected_at, 0) <= ?
+                  AND COALESCE(last_quota_check_at, 0) <= ?
+                  AND (? <= 0 OR COALESCE(discovery_cooldown_days, 0) >= ? OR COALESCE(discovery_injected_at, 0) <= ?)
+                  {type_clause}
+                  {provider_clause}
+                ORDER BY
+                    CASE WHEN COALESCE(last_quota_check_at, 0) <= 0 THEN 0 ELSE 1 END ASC,
+                    COALESCE(last_quota_check_at, 0) ASC,
+                    COALESCE(discovery_cooldown_days, 0) DESC,
+                    COALESCE(discovery_injected_at, updated_at, 0) ASC,
+                    COALESCE(priority_desired, 0) ASC,
+                    name ASC
+                LIMIT ?
+                """,
+                args,
+            ).fetchall()
+        return [dict(row) for row in rows]
