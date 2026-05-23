@@ -9770,14 +9770,16 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 <div class="field s2"><label>阈值天数</label><input id="tokenRescueThreshold" type="number" min="0" max="365" step="0.5" value="3"></div>
 <div class="field s2"><label>Canary 个数</label><input id="tokenRescueCanary" type="number" min="1" max="50" value="5"></div>
 <div class="field s2"><label>本次上限</label><input id="tokenRescueMaxBatch" type="number" min="1" max="500" value="50"></div>
+<div class="field s2"><label>防重复小时</label><input id="tokenRescueMinAge" type="number" min="0" max="720" step="1" value="24"></div>
 <label class="token-rescue-check s3"><input id="tokenRescueInstallFirst" type="checkbox" checked>执行前同步远端急救脚本</label>
 </div>
 <div class="token-rescue-actions">
 <button class="btn" id="btnTokenRescueRun">早救当前面板</button>
+<button class="btn" id="btnTokenRescueTakeover">接管强刷当前面板</button>
 <button class="btn danger" id="btnTokenRescueDead">死亡账号强救</button>
 <button class="btn soft" id="btnTokenRescueSelected">急救选中账号</button>
 </div>
-<div class="note" id="tokenRescueLine">建议先“扫描候选”。“死亡账号强救”只对已停用/死亡账号强制刷新，成功会写回新 token，失败会隔离并触发熔断保护。</div>
+<div class="note" id="tokenRescueLine">建议先“扫描候选”。“接管强刷当前面板”会无视到期时间、按本次上限单线程刷新活跃账号，并跳过防重复小时内已尝试/已成功的账号。</div>
 <pre class="token-rescue-output" id="tokenRescueOutput"></pre>
 </div>
 <div class="section section-anchor" id="panelManagementSection">
@@ -9868,7 +9870,7 @@ tbody tr.sel td{background:rgba(211,232,246,.76)}
 10. 自动调度不再做活跃池补位或自动池管理；额度部分改成“记录 + 按策略处理 + 到点重检 + 慢探测补 reset_at”。
 11. 所有耗时操作都会显示进度条、预计剩余时间和实时统计。
 12. 多面板模式下，上方标签切换的是“当前工作区”；手动操作默认只针对当前面板，自动调度仍按所有启用面板执行。
-13. Token 急救在 Cleaner/SSH 层执行，不改 CPA 容器；“死亡账号强救”只处理已停用账号并带 Canary/熔断/隔离。
+13. Token 急救在 Cleaner/SSH 层执行，不改 CPA 容器；“接管强刷当前面板”可无视到期时间分批刷新，“死亡账号强救”只处理已停用账号；两者都带防重复、Canary、熔断和隔离。
 14. 连接、并发和自动调度等详细设置默认折叠，按需展开“高级设置”即可。</pre><div style="text-align:right"><button class="btn" id="btnHelpClose">关闭</button></div></div></div>
 <div class="modal-mask" id="panelEditorMask"><div class="modal panel-editor">
 <h3 id="panelEditorTitle">新增工作区</h3>
@@ -10095,9 +10097,9 @@ async function run(a,needSel=false,ask=""){try{if(a==="check_quota"&&!QUOTA_CHEC
 function tokenRescueNum(id,def,lo,hi){const el=document.getElementById(id);let v=Number((el&&el.value)||def);if(!Number.isFinite(v))v=def;if(lo!==undefined)v=Math.max(lo,v);if(hi!==undefined)v=Math.min(hi,v);return v}
 function tokenRescuePanelId(){const panel=currentPanel();return(panel&&panel.id)||ACTIVE_PANEL_ID||""}
 function tokenRescueSelectedNames(){const panelId=tokenRescuePanelId();const out=[];for(const raw of Array.from(SEL)){const text=String(raw||"");let pid="",name=text;if(text.includes("::")){const parts=text.split("::");pid=parts.shift()||"";name=parts.join("::")}if(panelId&&pid&&pid!==panelId)continue;name=String(name||"").trim();if(name&&!out.includes(name))out.push(name)}return out}
-function tokenRescuePayload(extra={}){return{config:rcfg(),panel_id:tokenRescuePanelId(),threshold_days:tokenRescueNum("tokenRescueThreshold",3,0,365),canary_size:Math.round(tokenRescueNum("tokenRescueCanary",5,1,50)),max_batch:Math.round(tokenRescueNum("tokenRescueMaxBatch",50,1,500)),install_first:!!(document.getElementById("tokenRescueInstallFirst")||{}).checked,...extra}}
+function tokenRescuePayload(extra={}){return{config:rcfg(),panel_id:tokenRescuePanelId(),threshold_days:tokenRescueNum("tokenRescueThreshold",3,0,365),canary_size:Math.round(tokenRescueNum("tokenRescueCanary",5,1,50)),max_batch:Math.round(tokenRescueNum("tokenRescueMaxBatch",50,1,500)),min_refresh_age_hours:tokenRescueNum("tokenRescueMinAge",24,0,720),install_first:!!(document.getElementById("tokenRescueInstallFirst")||{}).checked,...extra}}
 function tokenRescueInner(result){if(!result||typeof result!=="object")return null;if(result.parsed_output&&typeof result.parsed_output==="object")return result.parsed_output;const out=String(result.output||"").trim();if(!out)return null;try{return JSON.parse(out)}catch(_){for(const line of out.split(/\r?\n/).reverse()){const t=line.trim();if(t.startsWith("{")&&t.endsWith("}")){try{return JSON.parse(t)}catch(__){}}}}return null}
-function tokenRescueMessage(d){const parts=[];if(d.message)parts.push(d.message);const results=Array.isArray(d.results)?d.results:[];for(const r of results){const inner=tokenRescueInner(r);const head=`${r.panel||"-"} / ${r.server||"-"}`;if(inner){const can=inner.canary||{};const bat=inner.batch||{};parts.push(`${head}: decision=${inner.decision||"-"} candidates=${inner.candidate_count||0} refreshed=${Number(can.refreshed||0)+Number(bat.refreshed||0)} failed=${Number(can.failed||0)+Number(bat.failed||0)} quarantined=${Number(can.quarantined||0)+Number(bat.quarantined||0)} circuit=${inner.circuit_open?"OPEN":"ok"}`)}else{parts.push(`${head}: ${r.ok?"ok":"failed"}${r.error?` · ${r.error}`:""}`)}}return parts.join("；")||"完成"}
+function tokenRescueMessage(d){const parts=[];if(d.message)parts.push(d.message);const results=Array.isArray(d.results)?d.results:[];for(const r of results){const inner=tokenRescueInner(r);const head=`${r.panel||"-"} / ${r.server||"-"}`;if(inner){const can=inner.canary||{};const bat=inner.batch||{};const filter=inner.candidate_filter||{};parts.push(`${head}: decision=${inner.decision||"-"} candidates=${inner.candidate_count||0} skipped_recent=${Number(filter.skipped_recent||0)} refreshed=${Number(can.refreshed||0)+Number(bat.refreshed||0)} failed=${Number(can.failed||0)+Number(bat.failed||0)} quarantined=${Number(can.quarantined||0)+Number(bat.quarantined||0)} circuit=${inner.circuit_open?"OPEN":"ok"}`)}else{parts.push(`${head}: ${r.ok?"ok":"failed"}${r.error?` · ${r.error}`:""}`)}}return parts.join("；")||"完成"}
 function tokenRescueOutput(d){const out=document.getElementById("tokenRescueOutput");if(!out)return;const safe={...d};if(safe.state)delete safe.state;out.textContent=JSON.stringify(safe,null,2);out.classList.add("active")}
 async function tokenRescue(action,extra={},ask=""){const line=document.getElementById("tokenRescueLine");try{const panelId=tokenRescuePanelId();if(action!=="status"&&!panelId){alert("请先在上方选择一个 CPA 工作区；急救默认只作用单个面板。");return}if(ask&&!window.confirm(ask))return;const payload=tokenRescuePayload(extra);line.textContent="Token 急救执行中，请等待...";const path=action==="status"?"/api/token-rescue/status":(action==="scan"?"/api/token-rescue/scan":"/api/token-rescue/run");const d=await j(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});if(d.state)sync(d.state);line.textContent=tokenRescueMessage(d);tokenRescueOutput(d)}catch(e){if(e.code===401){showLogin(e.message);return}line.textContent=`Token 急救失败: ${e.message}`}}
 let AUTO_PROGRESS_TIMER=null;
@@ -10124,6 +10126,7 @@ document.getElementById("btn401Rescue").onclick=()=>run("rescue_401",false,"立�
 document.getElementById("btnTokenRescueStatus").onclick=()=>tokenRescue("status");
 document.getElementById("btnTokenRescueScan").onclick=()=>tokenRescue("scan");
 document.getElementById("btnTokenRescueRun").onclick=()=>tokenRescue("run",{apply:true},"确认对当前面板执行 Token 早救？会按 Canary 先试少量账号，异常会熔断。");
+document.getElementById("btnTokenRescueTakeover").onclick=()=>tokenRescue("run",{apply:true,force_all:true},"确认接管强刷当前面板？会无视到期时间，但仍只按本次上限、单线程、Canary+熔断执行，并跳过防重复小时内已刷/已尝试账号。");
 document.getElementById("btnTokenRescueDead").onclick=()=>tokenRescue("run",{apply:true,include_disabled:true,disabled_only:true,force_all:true},"确认对当前面板执行“死亡账号强救”？仅尝试已停用/死亡账号；无效或复用的 refresh_token 会被隔离。");
 document.getElementById("btnTokenRescueSelected").onclick=()=>{const names=tokenRescueSelectedNames();if(!names.length){alert("请先展开手动操作并勾选要急救的账号");return}tokenRescue("run",{apply:true,include_disabled:true,force_all:true,names},"确认急救当前面板已选中的账号？会强制刷新这些账号的 token。")};
 document.getElementById("btnDbSync").onclick=()=>run("db_sync");
@@ -10238,6 +10241,7 @@ def run_web_mode(host, port, no_browser, ns):
             cron = sum(1 for x in results if "cron=installed" in str(x.get("output") or ""))
             return f"Token急救守护状态: script={installed}/{len(results)} cron={cron}/{len(results)}"
         candidates = refreshed = failed = quarantined = 0
+        skipped_recent = 0
         circuit_open = 0
         for item in results:
             inner = _token_rescue_inner(item)
@@ -10245,6 +10249,10 @@ def run_web_mode(host, port, no_browser, ns):
                 continue
             try:
                 candidates += int(inner.get("candidate_count") or 0)
+            except Exception:
+                pass
+            try:
+                skipped_recent += int(((inner.get("candidate_filter") or {}).get("skipped_recent")) or 0)
             except Exception:
                 pass
             refreshed += _token_rescue_phase_total(inner, "refreshed")
@@ -10255,7 +10263,8 @@ def run_web_mode(host, port, no_browser, ns):
         label = "扫描" if command == "scan" else "刷新急救"
         status = "完成" if command_ok else "有失败"
         tail = f" 熔断面板={circuit_open}" if circuit_open else ""
-        return f"Token{label}{status}: 候选={candidates} 刷新成功={refreshed} 失败={failed} 隔离={quarantined}{tail}"
+        skip_part = f" 跳过近期={skipped_recent}" if skipped_recent else ""
+        return f"Token{label}{status}: 候选={candidates}{skip_part} 刷新成功={refreshed} 失败={failed} 隔离={quarantined}{tail}"
 
     def token_rescue_action(command, payload):
         payload = payload or {}
@@ -10275,6 +10284,7 @@ def run_web_mode(host, port, no_browser, ns):
         threshold_days = max(0.0, min(365.0, float(payload.get("threshold_days") if payload.get("threshold_days") not in (None, "") else 3.0)))
         canary_size = _i(payload.get("canary_size"), 5, 1, 50)
         max_batch = _i(payload.get("max_batch"), 50, 1, 500)
+        min_refresh_age_hours = max(0.0, min(720.0, float(payload.get("min_refresh_age_hours") if payload.get("min_refresh_age_hours") not in (None, "") else 0.0)))
         timeout_seconds = _i(payload.get("timeout_seconds"), 1900, 30, 7200)
         names = []
         for item in _names(payload.get("names") or payload.get("selected_rows")):
@@ -10302,6 +10312,7 @@ def run_web_mode(host, port, no_browser, ns):
             "--threshold-days", str(threshold_days),
             "--canary-size", str(canary_size),
             "--max-batch", str(max_batch),
+            "--min-refresh-age-hours", str(min_refresh_age_hours),
         ]
         if panel_id:
             args += ["--panel", panel_id]
@@ -10363,6 +10374,7 @@ def run_web_mode(host, port, no_browser, ns):
                 "threshold_days": threshold_days,
                 "canary_size": canary_size,
                 "max_batch": max_batch,
+                "min_refresh_age_hours": min_refresh_age_hours,
                 "names_count": len(names),
                 "message": _token_rescue_message(command, results, command_ok),
                 "results": results,

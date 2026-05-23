@@ -44,7 +44,7 @@
 
 - Web 模式登录页、会话管理与 TOTP 二步验证
 - Web 模式支持通过 `panels` 配置统一监控多个 CPA 面板
-- Web 模式提供 Codex Token 急救入口：扫描、早救当前面板、死亡账号强救、选中账号强制刷新
+- Web 模式提供 Codex Token 急救入口：扫描、早救当前面板、接管强刷当前面板、死亡账号强救、选中账号强制刷新
 - Docker / Docker Compose 部署
 - 无 `tkinter` 环境下可直接使用 Web 模式
 
@@ -426,6 +426,7 @@ CLI 版适合服务器或 SSH 环境，支持：
 
 - `--threshold-days 3`：只处理 3 天内过期或缺失过期时间的活跃 Codex 账号。
 - `--include-disabled` / `--disabled-only` / `--force-all`：手动急救大批死亡账号时使用；Web 的“死亡账号强救”会自动使用 `--disabled-only --force-all`，只尝试已停用账号。
+- `--min-refresh-age-hours 24`：防重复刷新；跳过最近 24 小时内已成功刷新或已尝试急救的账号。Web 默认值为 `24`，需要立即重试时可临时改为 `0`。
 - `--name <账号名>`：只急救指定账号；Web 的“急救选中账号”会按选中行传入。
 - `--canary-size 5`：每轮先刷新 5 个 canary。
 - `--canary-fail-ratio-percent 30` / `--canary-danger-fail-limit 2`：canary 失败率过高或危险失败达到阈值，立即熔断。
@@ -470,12 +471,16 @@ CLI 版适合服务器或 SSH 环境，支持：
 
 # 大批账号已经死亡时，只强救当前面板的已停用账号（仍然会 canary + 熔断）
 ./token_rescue_guard_ssh.py run --panel panel-d --apply --yes --include-disabled --disabled-only --force-all --canary-size 5 --max-batch 50
+
+# 接管一批新进来的活跃账号：即使没到期也分批强制刷新，但跳过最近 24 小时已处理账号
+./token_rescue_guard_ssh.py run --panel panel-d --apply --yes --force-all --min-refresh-age-hours 24 --canary-size 5 --max-batch 50
 ```
 
 Web 急救入口：
 
 - “扫描候选”：只看当前面板候选，不触发刷新。
 - “早救当前面板”：当前面板按阈值提前刷新，成功写回新 access/id/refresh token。
+- “接管强刷当前面板”：无视 token 到期时间，按本次上限慢速单线程刷新活跃账号；配合“防重复小时”可把新进账号分批接管。
 - “死亡账号强救”：只对已停用/死亡账号强制刷新；可救回的会恢复启用，不可救的会继续隔离并记录 `refresh_health`。
 - “急救选中账号”：展开手动操作并勾选账号后，只刷新选中的账号。
 

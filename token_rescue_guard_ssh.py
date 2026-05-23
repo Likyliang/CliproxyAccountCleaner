@@ -61,6 +61,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--include-disabled", action="store_true", help="also consider disabled/dead auth files")
     parser.add_argument("--disabled-only", action="store_true", help="only consider disabled/dead auth files")
     parser.add_argument("--force-all", action="store_true", help="ignore expiry threshold and refresh all matched candidates")
+    parser.add_argument("--min-refresh-age-hours", type=float, default=0.0, help="skip accounts refreshed/attempted within this many hours")
     parser.add_argument("--name", action="append", default=[], help="limit to an account/file name; may be repeated")
     parser.add_argument("--cron-minute", default="17", help="cron minute expression for command=cron")
     parser.add_argument("--cron-hour", default="*/2", help="cron hour expression for command=cron")
@@ -168,6 +169,7 @@ def guard_args(args: argparse.Namespace, auth_dir: str, command: str) -> List[st
         "--canary-danger-fail-limit", str(args.canary_danger_fail_limit),
         "--batch-danger-fail-limit", str(args.batch_danger_fail_limit),
         "--refresh-interval-seconds", str(args.refresh_interval_seconds),
+        "--min-refresh-age-hours", str(args.min_refresh_age_hours),
     ]
     if command == "run" and args.apply:
         argv.append("--apply")

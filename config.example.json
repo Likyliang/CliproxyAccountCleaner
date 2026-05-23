@@ -107,6 +107,7 @@
   "token_rescue_guard_canary_size": 5,
   "token_rescue_guard_max_batch": 50,
   "token_rescue_guard_sleep_seconds": 0.5,
+  "token_rescue_guard_min_refresh_age_hours": 24,
   "token_rescue_guard_canary_fail_ratio_percent": 30,
   "token_rescue_guard_canary_danger_fail_limit": 2,
   "token_rescue_guard_batch_danger_fail_limit": 3,

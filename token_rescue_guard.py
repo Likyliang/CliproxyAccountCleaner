@@ -268,6 +268,30 @@ def ensure_refresh_interval(items: list[dict[str, Any]], auth_dir: Path, backup_
     return changed
 
 
+def latest_refresh_touch(data: dict[str, Any]) -> dt.datetime | None:
+    latest = None
+    for key in (
+        "token_rescue_last_attempt_at",
+        "token_rescue_last_success_at",
+        "last_rescue_at",
+        "refresh_health_checked_at",
+        "last_refresh",
+    ):
+        parsed = parse_time(data.get(key))
+        if parsed and (latest is None or parsed > latest):
+            latest = parsed
+    return latest
+
+
+def is_recently_touched(item: dict[str, Any], now: dt.datetime, min_age_hours: float) -> bool:
+    if min_age_hours <= 0:
+        return False
+    latest = latest_refresh_touch(item.get("data") or {})
+    if latest is None:
+        return False
+    return latest > now - dt.timedelta(hours=float(min_age_hours))
+
+
 def candidate_items(
     items: list[dict[str, Any]],
     now: dt.datetime,
@@ -277,10 +301,12 @@ def candidate_items(
     disabled_only: bool = False,
     force_all: bool = False,
     names: set[str] | None = None,
-) -> list[dict[str, Any]]:
+    min_refresh_age_hours: float = 0.0,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     cutoff = now + dt.timedelta(days=threshold_days)
     wanted = {str(x or "").strip() for x in (names or set()) if str(x or "").strip()}
     out = []
+    stats = {"matched_before_recent_filter": 0, "skipped_recent": 0}
     for item in items:
         if wanted and str(item.get("name") or "").strip() not in wanted:
             continue
@@ -292,9 +318,26 @@ def candidate_items(
             continue
         expiry = item["expiry"]
         if force_all or expiry is None or expiry <= cutoff:
+            stats["matched_before_recent_filter"] += 1
+            if is_recently_touched(item, now, min_refresh_age_hours):
+                stats["skipped_recent"] += 1
+                continue
             out.append(item)
     out.sort(key=lambda x: (x["expiry"] or dt.datetime.min.replace(tzinfo=dt.timezone.utc), x["name"]))
-    return out
+    return out, stats
+
+
+def record_refresh_attempt(item: dict[str, Any], auth_dir: Path, backup_dir: Path, copied: set[str], interval_seconds: int, phase: str) -> None:
+    path: Path = item["path"]
+    data = dict(item["data"])
+    backup_file(path, auth_dir, backup_dir, copied)
+    now = utc_now().isoformat()
+    data["token_rescue_last_attempt_at"] = now
+    data["token_rescue_last_phase"] = str(phase or "")
+    if interval_seconds > 0:
+        data["refresh_interval_seconds"] = interval_seconds
+    atomic_json_write(path, data)
+    item["data"] = data
 
 
 def apply_refresh_success(item: dict[str, Any], payload: dict[str, Any], auth_dir: Path, backup_dir: Path, copied: set[str], interval_seconds: int) -> bool:
@@ -320,6 +363,7 @@ def apply_refresh_success(item: dict[str, Any], payload: dict[str, Any], auth_di
         data["email"] = email
     data["expired"] = (utc_now() + dt.timedelta(seconds=expires_in)).isoformat()
     data["last_refresh"] = utc_now().isoformat()
+    data["token_rescue_last_success_at"] = utc_now().isoformat()
     data["type"] = "codex"
     data["status"] = "success"
     data["disabled"] = False
@@ -387,6 +431,7 @@ def process_refreshes(
     failures = Counter()
     for idx, item in enumerate(selected, 1):
         result["attempted"] += 1
+        record_refresh_attempt(item, auth_dir, backup_dir, copied, args.refresh_interval_seconds, phase)
         status, payload = refresh_once(str(item["data"].get("refresh_token") or ""), args.timeout)
         if status == 200 and apply_refresh_success(item, payload, auth_dir, backup_dir, copied, args.refresh_interval_seconds):
             result["refreshed"] += 1
@@ -446,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--include-disabled", action="store_true", help="also consider disabled/dead auth files")
     ap.add_argument("--disabled-only", action="store_true", help="only consider disabled/dead auth files")
     ap.add_argument("--force-all", action="store_true", help="ignore expiry threshold and refresh all matched candidates")
+    ap.add_argument("--min-refresh-age-hours", type=float, default=0.0, help="skip accounts refreshed/attempted within this many hours")
     ap.add_argument("--name", action="append", default=[], help="limit to an account/file name; may be repeated")
     ap.add_argument("--report-dir", default="/opt/cliproxy/logs/token-rescue-guard")
     ap.add_argument("--backup-dir", default="/opt/cliproxy/backups/token-rescue-guard")
@@ -468,7 +514,8 @@ def main(argv: list[str] | None = None) -> int:
     backup_dir = Path(args.backup_dir) / run_id
     items, counts, active_expiry, disabled_expiry = load_auths(auth_dir, now)
     selected_names = {str(x or "").strip() for x in (args.name or []) if str(x or "").strip()}
-    candidates = candidate_items(
+    min_refresh_age_hours = max(0.0, float(args.min_refresh_age_hours or 0.0))
+    candidates, candidate_filter_stats = candidate_items(
         items,
         now,
         args.threshold_days,
@@ -476,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
         disabled_only=bool(args.disabled_only),
         force_all=bool(args.force_all),
         names=selected_names,
+        min_refresh_age_hours=min_refresh_age_hours,
     )
     report: dict[str, Any] = {
         "run_id": run_id,
@@ -488,7 +536,9 @@ def main(argv: list[str] | None = None) -> int:
         "include_disabled": bool(args.include_disabled),
         "disabled_only": bool(args.disabled_only),
         "force_all": bool(args.force_all),
+        "min_refresh_age_hours": min_refresh_age_hours,
         "selected_names": sorted(selected_names),
+        "candidate_filter": dict(candidate_filter_stats),
         "counts": dict(counts),
         "active_expiry": dict(active_expiry),
         "disabled_expiry": dict(disabled_expiry),
@@ -496,7 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         "candidate_sample": [x["name"] for x in candidates[:10]],
         "backup_dir": str(backup_dir) if args.apply else "",
         "refresh_interval_changed": 0,
-        "refresh_interval_scope": "candidates" if (args.disabled_only or selected_names) else "all",
+        "refresh_interval_scope": "candidates" if (args.disabled_only or selected_names or args.force_all) else "all",
         "canary": None,
         "batch": None,
         "circuit_open": False,
@@ -506,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
     copied: set[str] = set()
     if args.apply:
         backup_dir.mkdir(parents=True, exist_ok=True)
-        interval_items = candidates if (args.disabled_only or selected_names) else items
+        interval_items = candidates if (args.disabled_only or selected_names or args.force_all) else items
         changed = ensure_refresh_interval(interval_items, auth_dir, backup_dir, copied, args.refresh_interval_seconds)
         report["refresh_interval_changed"] = changed
 
@@ -551,7 +601,9 @@ def main(argv: list[str] | None = None) -> int:
         "include_disabled": report["include_disabled"],
         "disabled_only": report["disabled_only"],
         "force_all": report["force_all"],
+        "min_refresh_age_hours": report["min_refresh_age_hours"],
         "selected_count": len(report["selected_names"]),
+        "candidate_filter": report["candidate_filter"],
         "refresh_interval_scope": report["refresh_interval_scope"],
         "active_expiry": report["active_expiry"],
         "disabled_expiry": report["disabled_expiry"],
