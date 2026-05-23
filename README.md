@@ -36,12 +36,15 @@
 - 健康凭证按优先级自适应分桶轮询，避免同一凭证被 CPA 反复命中
 - 待发现凭证可安全进入健康分桶分担流量，同时保留“发现层”统计
 - 已入桶但仍无 `reset_at` 的待发现凭证会逐日降温后移，并可在 Web 中单独筛选
-- 发现层缺 `reset_at` 凭证可按低频、小批量、单线程“慢探测”补齐 reset 时间，避免大规模扫号
+- 发现层缺 `reset_at` 凭证可按低频、小批量、低并发“慢探测”补齐 reset 时间，避免大规模扫号
+- 自动任务支持随机错峰，避免多面板/多任务固定秒点同时触发
+- 风控保护模式可自动熔断/降速、限制单账号触达次数、canary 小批次试探，并隔离疑似高风险凭证
 
 ### 运行与部署
 
 - Web 模式登录页、会话管理与 TOTP 二步验证
 - Web 模式支持通过 `panels` 配置统一监控多个 CPA 面板
+- Web 模式提供 Codex Token 急救入口：扫描、早救当前面板、死亡账号强救、选中账号强制刷新
 - Docker / Docker Compose 部署
 - 无 `tkinter` 环境下可直接使用 Web 模式
 
@@ -54,6 +57,8 @@ cliproxy_web_mode.py           Web 端逻辑
 credential_db.py               本地凭证状态库
 priority_sync.py               优先级计划与管理端同步
 priority_sync_ssh.py           SSH 快速优先级同步
+token_rescue_guard.py          CPA 宿主机侧 Codex token 急救守护
+token_rescue_guard_ssh.py      Cleaner 侧 SSH 安装/扫描/急救入口
 config.example.json            配置模板
 Dockerfile
 docker-compose.yml
@@ -121,6 +126,7 @@ python CliproxyAccountCleaner.py --no-browser
 - 支持自动巡检和关闭进度展示
 - 支持在一个页面里通过标签切换多个 CPA 面板工作区
 - 手动操作默认只作用当前标签对应的面板，自动巡检仍可同时轮询多个面板
+- 支持在 “Codex Token 急救” 区块直接触发当前面板的 token 扫描/刷新急救
 - 可通过 `web_login_username` / `web_login_password` 开启登录保护
 - 可通过 `web_totp_secret` 为网页登录追加验证器动态码
 
@@ -244,7 +250,7 @@ CLI 版适合服务器或 SSH 环境，支持：
   "primary_quota_threshold": 99,
   "auto_enabled": false,
   "auto_interval_minutes": 30,
-  "auto_action_401": "停用",
+  "auto_action_401": "仅标记",
   "auto_action_quota": "关闭",
   "auto_keep_active_count": 0,
   "auto_allow_scan_closed": false,
@@ -263,13 +269,33 @@ CLI 版适合服务器或 SSH 环境，支持：
   "priority_discovery_cooldown_enabled": true,
   "priority_discovery_cooldown_after_hours": 24,
   "priority_discovery_cooldown_max_days": 6,
+  "priority_write_limit_enabled": true,
+  "priority_write_limit_per_day": 2,
+  "priority_write_limit_window_hours": 24,
+  "risk_guard_enabled": true,
+  "risk_guard_touch_limit_per_day": 3,
+  "risk_guard_touch_window_hours": 24,
+  "risk_guard_circuit_min_checked": 20,
+  "risk_guard_degrade_ratio_percent": 35,
+  "risk_guard_circuit_ratio_percent": 60,
+  "risk_guard_cooldown_minutes": 360,
+  "risk_guard_degraded_discovery_limit": 5,
+  "risk_guard_degraded_workers": 1,
+  "risk_guard_quarantine_days": 3,
+  "risk_guard_canary_enabled": true,
+  "risk_guard_canary_size": 5,
+  "risk_guard_canary_min_candidates": 20,
+  "risk_guard_canary_bad_ratio_percent": 40,
+  "auto_task_jitter_enabled": true,
+  "auto_task_jitter_min_seconds": 30,
+  "auto_task_jitter_max_seconds": 300,
   "auto_discovery_quota_probe_enabled": true,
-  "auto_discovery_quota_probe_interval_minutes": 720,
-  "auto_discovery_quota_probe_limit": 5,
-  "auto_discovery_quota_probe_workers": 1,
-  "auto_discovery_quota_probe_min_age_hours": 24,
-  "auto_discovery_quota_probe_retry_hours": 72,
-  "auto_discovery_quota_probe_min_cooldown_days": 1
+  "auto_discovery_quota_probe_interval_minutes": 240,
+  "auto_discovery_quota_probe_limit": 25,
+  "auto_discovery_quota_probe_workers": 2,
+  "auto_discovery_quota_probe_min_age_hours": 6,
+  "auto_discovery_quota_probe_retry_hours": 24,
+  "auto_discovery_quota_probe_min_cooldown_days": 0
 }
 ```
 
@@ -291,7 +317,7 @@ CLI 版适合服务器或 SSH 环境，支持：
 
 核心规则：
 
-- 401 凭证不参与轮询；额度耗尽凭证沉到低优先级层。
+- 401 凭证保持启用但沉到最低优先级，由 CPA 持续接管刷新/AT 恢复；额度耗尽凭证沉到低优先级层。
 - 健康凭证包含两类：
   - 已知 `reset_at` 的健康凭证；
   - 缺少 `reset_at`、但未停用、非备用、非 401、非额度耗尽的待发现凭证。
@@ -300,7 +326,7 @@ CLI 版适合服务器或 SSH 环境，支持：
 - 健康总量较小时自动收缩桶数量；总量较大时允许超过 7 桶，但仍尽量保证每桶不超过 100 个。
 - 待发现凭证会直接参与健康分桶，但仍保留原始 `priority_group=reset_at_missing`，Web 统计中会显示为“发现-D0 / 发现-D1 …”，便于后续识别与恢复。
 - 待发现凭证第一次进入 D 桶时会记录入桶时间；如果之后仍没有拿到 `reset_at`，默认每 24 小时后移一档（例如 D0 -> D1 -> D2 …，最多 6 天），避免它长期停留在前排被反复命中。
-- 对已入 D 桶但仍无 `reset_at` 的待发现凭证，自动调度会做“慢探测”：默认每 12 小时每面板只取 5 个，单线程查询额度；每个账号默认至少隔 72 小时才会再次探测，避免反复打同一凭证。
+- 对已入 D 桶但仍无 `reset_at` 的待发现凭证，自动调度会做“慢探测”：默认每 4 小时每面板最多取 25 个，低并发查询额度；每个账号默认至少隔 24 小时才会再次探测，避免反复打同一凭证。
 - Web 账号列表的“状态筛选”提供“发现入轮询”和“发现冷却/后移”，用于快速查看已经参与轮询、以及已经触发逐日降温的待发现凭证。
 
 默认配置：
@@ -318,13 +344,33 @@ CLI 版适合服务器或 SSH 环境，支持：
   "priority_discovery_cooldown_enabled": true,
   "priority_discovery_cooldown_after_hours": 24,
   "priority_discovery_cooldown_max_days": 6,
+  "priority_write_limit_enabled": true,
+  "priority_write_limit_per_day": 2,
+  "priority_write_limit_window_hours": 24,
+  "risk_guard_enabled": true,
+  "risk_guard_touch_limit_per_day": 3,
+  "risk_guard_touch_window_hours": 24,
+  "risk_guard_circuit_min_checked": 20,
+  "risk_guard_degrade_ratio_percent": 35,
+  "risk_guard_circuit_ratio_percent": 60,
+  "risk_guard_cooldown_minutes": 360,
+  "risk_guard_degraded_discovery_limit": 5,
+  "risk_guard_degraded_workers": 1,
+  "risk_guard_quarantine_days": 3,
+  "risk_guard_canary_enabled": true,
+  "risk_guard_canary_size": 5,
+  "risk_guard_canary_min_candidates": 20,
+  "risk_guard_canary_bad_ratio_percent": 40,
+  "auto_task_jitter_enabled": true,
+  "auto_task_jitter_min_seconds": 30,
+  "auto_task_jitter_max_seconds": 300,
   "auto_discovery_quota_probe_enabled": true,
-  "auto_discovery_quota_probe_interval_minutes": 720,
-  "auto_discovery_quota_probe_limit": 5,
-  "auto_discovery_quota_probe_workers": 1,
-  "auto_discovery_quota_probe_min_age_hours": 24,
-  "auto_discovery_quota_probe_retry_hours": 72,
-  "auto_discovery_quota_probe_min_cooldown_days": 1
+  "auto_discovery_quota_probe_interval_minutes": 240,
+  "auto_discovery_quota_probe_limit": 25,
+  "auto_discovery_quota_probe_workers": 2,
+  "auto_discovery_quota_probe_min_age_hours": 6,
+  "auto_discovery_quota_probe_retry_hours": 24,
+  "auto_discovery_quota_probe_min_cooldown_days": 0
 }
 ```
 
@@ -338,13 +384,24 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `priority_discovery_cooldown_enabled`：启用待发现凭证逐日降温，默认开启。
 - `priority_discovery_cooldown_after_hours`：待发现凭证入 D 桶后仍无 `reset_at`，每隔多少小时后移一档，默认 `24`。
 - `priority_discovery_cooldown_max_days`：最多后移多少档，默认 `6`，对应从 D0 逐日退到 D6。
+- `priority_write_limit_enabled`：启用非紧急 priority 写回限速，默认开启。
+- `priority_write_limit_per_day`：同一账号在限速窗口内最多写回几次 priority，默认 `2`。
+- `priority_write_limit_window_hours`：priority 写回限速窗口，默认 `24` 小时。401 / 额度耗尽 / 额度恢复等保护性变更会绕过限速。
+- `risk_guard_enabled`：启用风控保护模式，默认开启。
+- `risk_guard_touch_limit_per_day` / `risk_guard_touch_window_hours`：单账号主动探测触达上限，默认 24 小时最多 3 次；保护性复查不受此限制但仍记录触达。
+- `risk_guard_circuit_min_checked` / `risk_guard_degrade_ratio_percent` / `risk_guard_circuit_ratio_percent`：当单轮检测样本足够且异常比例升高时自动降速或熔断，默认 20 个样本、35% 降速、60% 熔断。
+- `risk_guard_cooldown_minutes`：降速/熔断持续时间，默认 `360` 分钟。
+- `risk_guard_degraded_discovery_limit` / `risk_guard_degraded_workers`：降速期间发现层慢探测最多 `5` 个、并发 `1`。
+- `risk_guard_quarantine_days`：疑似 deactivated / credential issue / security challenge 的账号短期隔离天数，默认 `3` 天。
+- `risk_guard_canary_enabled` / `risk_guard_canary_size` / `risk_guard_canary_min_candidates` / `risk_guard_canary_bad_ratio_percent`：大批量检测先跑小批次 canary，默认候选数达到 `20` 时先测 `5` 个；canary 异常比例达到 `40%` 则停止本轮并进入降速/熔断。
+- `auto_task_jitter_enabled` / `auto_task_jitter_min_seconds` / `auto_task_jitter_max_seconds`：自动任务写入下一次执行时间时追加随机错峰，默认 `30~300` 秒，避免多面板/多任务固定秒点同时触发。
 - `auto_discovery_quota_probe_enabled`：启用发现层缺 `reset_at` 慢探测，默认开启。
-- `auto_discovery_quota_probe_interval_minutes`：慢探测自动任务间隔，默认 `720` 分钟（12 小时）。
-- `auto_discovery_quota_probe_limit`：每次每面板最多探测多少个候选，默认 `5`。
-- `auto_discovery_quota_probe_workers`：慢探测并发，默认 `1`，建议保持单线程。
-- `auto_discovery_quota_probe_min_age_hours`：入 D 桶至少多久后才允许慢探测，默认 `24` 小时。
-- `auto_discovery_quota_probe_retry_hours`：同一账号探测后仍无 `reset_at`，至少间隔多久才允许再探，默认 `72` 小时。
-- `auto_discovery_quota_probe_min_cooldown_days`：只探测已逐日降温到指定天数的发现层账号，默认 `1`，即至少从 D0 后移过一次。
+- `auto_discovery_quota_probe_interval_minutes`：慢探测自动任务间隔，默认 `240` 分钟（4 小时）。
+- `auto_discovery_quota_probe_limit`：每次每面板最多探测多少个候选，默认 `25`。
+- `auto_discovery_quota_probe_workers`：慢探测并发，默认 `2`，建议保持低并发。
+- `auto_discovery_quota_probe_min_age_hours`：入 D 桶至少多久后才允许慢探测，默认 `6` 小时。
+- `auto_discovery_quota_probe_retry_hours`：同一账号探测后仍无 `reset_at`，至少间隔多久才允许再探，默认 `24` 小时。
+- `auto_discovery_quota_probe_min_cooldown_days`：只探测已逐日降温到指定天数的发现层账号，默认 `0`，即进入 D 桶并满足年龄后即可被抽样。
 
 同步方式：
 
@@ -352,6 +409,81 @@ CLI 版适合服务器或 SSH 环境，支持：
 - `priority_sync.py plan` 可生成同步计划并写入本地状态库。
 - `priority_sync.py apply --yes` 通过 CPA 管理端 API 写回 auth-file priority。
 - `priority_sync_ssh.py apply --yes --priority-only` 可在配置了服务器 SSH 信息时快速写回远端 auth-file。
+
+
+## Codex Token 早救守护（CPA 更新不失效）
+
+不要把 Codex token 早救逻辑改进 `cli-proxy-api` / CPA 容器内部：CPA 镜像经常更新，容器内改动容易丢失。当前方案放在 **CliproxyAccountCleaner 运维层**，通过 SSH 安装到宿主机 `/opt/cliproxy/bin` 和 `/etc/cron.d`，独立于 CPA 镜像，CPA 更新后仍然生效。
+
+目标策略：**提前巡检 + 单线程刷新 + 小批 canary + 失败熔断 + 坏账号隔离**。
+
+文件：
+
+- `token_rescue_guard.py`：运行在 CPA 宿主机上的实际守护脚本，只读取/写入 auth JSON，不打印 token。
+- `token_rescue_guard_ssh.py`：从 Cleaner 侧通过 SSH 安装、扫描、启用 cron、手动运行。
+
+默认安全参数：
+
+- `--threshold-days 3`：只处理 3 天内过期或缺失过期时间的活跃 Codex 账号。
+- `--include-disabled` / `--disabled-only` / `--force-all`：手动急救大批死亡账号时使用；Web 的“死亡账号强救”会自动使用 `--disabled-only --force-all`，只尝试已停用账号。
+- `--name <账号名>`：只急救指定账号；Web 的“急救选中账号”会按选中行传入。
+- `--canary-size 5`：每轮先刷新 5 个 canary。
+- `--canary-fail-ratio-percent 30` / `--canary-danger-fail-limit 2`：canary 失败率过高或危险失败达到阈值，立即熔断。
+- `--max-batch 50`：canary 通过后，每轮最多继续单线程刷新 50 个。
+- `--sleep 0.5`：账号之间固定间隔，避免并发/重放。
+- `--batch-danger-fail-limit 3`：批处理中危险失败达到阈值就停。
+- `--refresh-interval-seconds 3600`：给 Codex auth 文件写入 1 小时刷新窗口，避免 CPA 默认多天提前批量刷新。
+
+危险失败会自动隔离：
+
+- `refresh_token_reused`
+- `refresh_token_invalidated`
+- `app_session_terminated`
+- HTTP 401 类 refresh 失败
+
+隔离会写入：
+
+```json
+{
+  "disabled": true,
+  "refresh_health": "refresh_token_invalid_or_reused"
+}
+```
+
+常用命令：
+
+```bash
+# 安装到所有已配置 CPA 宿主机，不触发刷新
+./token_rescue_guard_ssh.py install
+
+# 只扫描，不触发刷新/写入 token
+./token_rescue_guard_ssh.py scan --threshold-days 3
+
+# 启用两小时一次的自动早救 cron（会 canary + 熔断 + 隔离）
+./token_rescue_guard_ssh.py cron --yes --cron-minute 17 --cron-hour '*/2'
+
+# 查看脚本与 cron 是否已安装
+./token_rescue_guard_ssh.py status
+
+# 手动执行一轮真实早救，必须显式 --apply --yes
+./token_rescue_guard_ssh.py run --apply --yes --threshold-days 3 --canary-size 5 --max-batch 50
+
+# 大批账号已经死亡时，只强救当前面板的已停用账号（仍然会 canary + 熔断）
+./token_rescue_guard_ssh.py run --panel panel-d --apply --yes --include-disabled --disabled-only --force-all --canary-size 5 --max-batch 50
+```
+
+Web 急救入口：
+
+- “扫描候选”：只看当前面板候选，不触发刷新。
+- “早救当前面板”：当前面板按阈值提前刷新，成功写回新 access/id/refresh token。
+- “死亡账号强救”：只对已停用/死亡账号强制刷新；可救回的会恢复启用，不可救的会继续隔离并记录 `refresh_health`。
+- “急救选中账号”：展开手动操作并勾选账号后，只刷新选中的账号。
+
+远端报告位置：
+
+- `/opt/cliproxy/logs/token-rescue-guard/cpa-token-rescue-guard-*.json`
+- `/opt/cliproxy/logs/cpa-token-rescue-guard.log`
+- 写入前备份：`/opt/cliproxy/backups/token-rescue-guard/<run_id>/`
 
 ## 二步验证配置
 
@@ -399,19 +531,22 @@ GUI、CLI、Web 共用以下行为：
 
 - `auto_enabled`：是否保持自动巡检长期启用；Web 模式重启后会按这个值自动恢复
 - `auto_interval_minutes`：自动巡检间隔（分钟）
-- `auto_action_401`：401 账号自动处理方式，支持 `停用` / `删除` / `仅标记`
+- `auto_action_401`：401 账号自动处理方式固定为 `仅标记`（不停用/不删除，最低优先级，由 CPA 接管并持续尝试恢复 AT）
 - `auto_action_quota`：额度耗尽账号自动处理方式，支持 `关闭` / `删除` / `仅标记`
 - `auto_keep_active_count`：活跃账号目标数，`<= 0` 视为不限制
 - `auto_allow_scan_closed`：备用池不足时，是否允许从已关闭账号补位
 - `auto_recover_quota_reset`：当额度耗尽账号记录了 `reset_at`，并且自动巡检处于等待阶段时，是否在重置时间到点后自动尝试恢复
-- `auto_discovery_quota_probe_*`：发现层缺 `reset_at` 慢探测参数；默认 12 小时一次、每面板 5 个、单线程、单账号 72 小时冷却
+- `priority_write_limit_*`：非紧急 priority 写回限速；默认同一账号 24 小时最多写 2 次，401 / 额度耗尽 / 额度恢复绕过
+- `risk_guard_*`：风控保护模式；提供面板熔断、自动降速、单账号触达上限、短期隔离和大批量 canary 小批次保护
+- `auto_task_jitter_*`：自动任务随机错峰，避免多面板在固定秒点同时打到 CPA 管理端
+- `auto_discovery_quota_probe_*`：发现层缺 `reset_at` 慢探测参数；默认 4 小时一次、每面板 25 个、低并发、单账号 24 小时冷却
 
 补充说明：
 
 - 在多面板 Web 模式下，上述自动巡检参数默认对每个面板分别生效
 - 如果某个面板项里单独填了这些自动巡检字段，则该面板优先使用自己的值
 - 自动恢复不会高频轮询整池账号，而是只盯住已知的 `reset_at` 时间点，在到点后约 1 分钟尝试恢复；失败账号会退避一段时间后再试
-- 发现层慢探测不会全量扫账号池，只从“已入 D 桶、仍缺 `reset_at`、未 401、未额度低层、非备用、未停用、已冷却”的账号中小批量抽取。
+- 发现层慢探测不会全量扫账号池，只从“已入 D 桶、仍缺 `reset_at`、未 401、未额度低层、非备用、未停用、满足入桶年龄/重试间隔”的账号中小批量抽取。
 
 Web 自动调度核心流程：
 

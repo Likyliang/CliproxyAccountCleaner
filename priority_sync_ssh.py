@@ -37,7 +37,8 @@ SSH_OPTS = [
 PANEL_SERVER_MAP = {
     "panel-a": {"server": "cli-vip", "remote_auth_dir": "/opt/cliproxy/auth-dir"},
     "panel-b": {"server": "cli-basic", "remote_auth_dir": "/root/CLIProxyAPI/auths"},
-    "panel-c": {"server": "cli-cpa-3", "remote_auth_dir": "/opt/cliproxy/auth-dir"},
+    "panel-c": {"server": "cli-cpa-aging", "remote_auth_dir": "/opt/cliproxy/auth-dir"},
+    "panel-d": {"server": "cli-cpa-5", "remote_auth_dir": "/opt/cliproxy/auth-dir"},
 }
 
 
@@ -185,10 +186,10 @@ def pull_remote_named_files(server: str, server_configs: Dict[str, Dict[str, str
         raise SSHSyncError(f"verify extract failed: server={server} dir={remote_auth_dir} stderr={tar_err.decode('utf-8', errors='ignore').strip()}")
 
 
-def rewrite_priority_status_only(raw_text: str, item, priority_only: bool = False) -> str:
+def rewrite_priority_status_only(raw_text: str, item, priority_only: bool = False, skip_priority: bool = False) -> str:
     original = json.loads(raw_text)
     before = dict(original)
-    if item.needs_priority_update:
+    if item.needs_priority_update and not bool(skip_priority):
         original["priority"] = int(item.desired_priority)
     if not priority_only and item.needs_status_update:
         original["disabled"] = bool(item.desired_disabled)
@@ -219,6 +220,7 @@ def apply_once(config_path: Path, cpamanager_base: str, only_panel: Optional[str
     config = mod.load_json(config_path)
     server_configs = load_server_configs()
     plan, summary = mod.build_plan(config, cpamanager_base, enable_non401=enable_non401)
+    limited_keys = mod.priority_rate_limited_keys(config_path, config, plan)
     grouped = plan_groups(plan, only_panel)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
     stamp_root = BACKUP_ROOT / stamp
@@ -244,26 +246,40 @@ def apply_once(config_path: Path, cpamanager_base: str, only_panel: Optional[str
         chmod_tree_private(server_root)
 
         server_entries = []
+        skipped_rate_limited = 0
         for item in items:
+            priority_limited = (item.panel_id, item.name) in limited_keys and item.needs_priority_update
             if priority_only:
                 if not item.needs_priority_update:
                     continue
-            elif item.classification == "invalid_401" and not item.needs_status_update:
-                continue
+                if priority_limited:
+                    setattr(item, "priority_apply_skipped_rate_limit", True)
+                    skipped_rate_limited += 1
+                    continue
             elif (
                 item.classification == "reset_at_missing"
                 and not bool(getattr(item, "discovery_injected", False))
                 and not item.needs_status_update
             ):
                 continue
+            elif priority_limited and not item.needs_status_update:
+                setattr(item, "priority_apply_skipped_rate_limit", True)
+                skipped_rate_limited += 1
+                continue
             source_path = original_root / item.name
             if not source_path.exists():
                 raise SSHSyncError(f"missing live auth file after pull: server={server} name={item.name}")
             raw_text = source_path.read_text(encoding="utf-8")
             item.current_priority = mod.parse_priority_from_json(raw_text)
+            priority_limited = (item.panel_id, item.name) in limited_keys and item.needs_priority_update
             if not item.needs_change:
                 continue
-            new_text = rewrite_priority_status_only(raw_text, item, priority_only=priority_only)
+            if priority_limited:
+                setattr(item, "priority_apply_skipped_rate_limit", True)
+                skipped_rate_limited += 1
+            new_text = rewrite_priority_status_only(raw_text, item, priority_only=priority_only, skip_priority=priority_limited)
+            if item.needs_priority_update and not priority_limited:
+                setattr(item, "priority_applied_this_run", True)
             upload_path = upload_root / item.name
             upload_path.parent.mkdir(parents=True, exist_ok=True)
             upload_path.write_text(new_text, encoding="utf-8")
@@ -288,6 +304,8 @@ def apply_once(config_path: Path, cpamanager_base: str, only_panel: Optional[str
                     "desired_disabled": item.desired_disabled,
                     "current_priority": item.current_priority,
                     "desired_priority": item.desired_priority,
+                    "priority_applied": bool(getattr(item, "priority_applied_this_run", False)),
+                    "priority_rate_limited": bool(getattr(item, "priority_apply_skipped_rate_limit", False)),
                     "original_sha256": sha256_bytes(raw_text.encode("utf-8")),
                     "upload_sha256": sha256_bytes(new_text.encode("utf-8")),
                 }
@@ -310,6 +328,7 @@ def apply_once(config_path: Path, cpamanager_base: str, only_panel: Optional[str
             "panel_ids": sorted({item.panel_id for item in items}),
             "remote_auth_dir": remote_auth_dir,
             "changed": len(server_entries),
+            "skipped_rate_limited": skipped_rate_limited,
             "entries": server_entries,
         }
 
@@ -321,6 +340,10 @@ def apply_once(config_path: Path, cpamanager_base: str, only_panel: Optional[str
     for items in grouped.values():
         synced_plan.extend(items)
     mod.sync_priority_plan_to_db(config_path, synced_plan, applied=True)
+    total_changed = sum(int((server_data or {}).get("changed") or 0) for server_data in (manifest.get("servers") or {}).values())
+    total_skipped_rate_limited = sum(int((server_data or {}).get("skipped_rate_limited") or 0) for server_data in (manifest.get("servers") or {}).values())
+    print(f"changed={total_changed}")
+    print(f"skipped_rate_limited={total_skipped_rate_limited}")
     return stamp
 
 

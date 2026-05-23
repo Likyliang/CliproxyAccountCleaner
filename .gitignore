@@ -8,6 +8,7 @@ __pycache__/
 .pytest_cache/
 config.json
 config.json.bak-*
+*.bak-*
 data/
 *history.jsonl
 *accounts.json

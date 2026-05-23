@@ -65,6 +65,13 @@ DEFAULT_PRIORITY_DISCOVERY_INJECTION_ROTATION_DAYS = 21
 DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_ENABLED = True
 DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_AFTER_HOURS = 24
 DEFAULT_PRIORITY_DISCOVERY_COOLDOWN_MAX_DAYS = len(DAY_BUCKETS) - 1
+DEFAULT_PRIORITY_WRITE_LIMIT_ENABLED = True
+DEFAULT_PRIORITY_WRITE_LIMIT_PER_DAY = 2
+DEFAULT_PRIORITY_WRITE_LIMIT_WINDOW_HOURS = 24
+REVIEW_401_OBSERVE_SECONDS = 24 * 60 * 60
+REVIEW_401_OBSERVE_SUCCESS_REQUIRED = 2
+REVIEW_401_OBSERVE_STATUS = "observing"
+REVIEW_401_STABLE_STATUS = "stable"
 
 
 class SyncError(RuntimeError):
@@ -108,8 +115,6 @@ class CredentialPlan:
 
     @property
     def needs_priority_update(self) -> bool:
-        if self.classification == "invalid_401":
-            return False
         return self.current_priority != self.desired_priority
 
     @property
@@ -925,6 +930,28 @@ def load_reason_maps() -> Tuple[Dict[Tuple[str, str], dict], Dict[Tuple[str, str
     )
 
 
+def review_401_blocks_priority(entry: Optional[dict], now_ts: Optional[int] = None) -> bool:
+    """Return True while a 401 review entry must stay at priority=0."""
+    if not entry:
+        return False
+    status = str(entry.get("last_recovery_status") or "").strip().lower()
+    if status == REVIEW_401_STABLE_STATUS:
+        return False
+    if status == REVIEW_401_OBSERVE_STATUS:
+        try:
+            observe_until = int(entry.get("observe_until") or 0)
+        except Exception:
+            observe_until = 0
+        try:
+            success_count = int(entry.get("observed_success_count") or 0)
+        except Exception:
+            success_count = 0
+        now = int(now_ts or time.time())
+        if observe_until > 0 and now >= observe_until and success_count >= REVIEW_401_OBSERVE_SUCCESS_REQUIRED:
+            return False
+    return True
+
+
 def classify_row(row: dict, review_401: Dict[Tuple[str, str], dict], disabled_reasons: Dict[Tuple[str, str], dict]) -> Tuple[str, Optional[int], str]:
     panel_id = str(row.get("panel_id") or "").strip()
     name = str(row.get("name") or "").strip()
@@ -934,7 +961,7 @@ def classify_row(row: dict, review_401: Dict[Tuple[str, str], dict], disabled_re
     disabled_entry = disabled_reasons.get(key)
     status_key = str(row.get("status_key") or "").strip()
 
-    if review_entry or str(row.get("invalid_401_kind") or "").strip() or status_key == "invalid_401":
+    if review_401_blocks_priority(review_entry) or str(row.get("invalid_401_kind") or "").strip() or status_key == "invalid_401":
         label = str((review_entry or {}).get("reason_label") or row.get("invalid_401_label") or "401").strip()
         return "invalid_401", None, label
 
@@ -1129,7 +1156,9 @@ def build_plan(config: dict, cpamanager_base: str, enable_non401: bool) -> Tuple
             optional_int(local_row.get("priority_desired")),
         )
         current_disabled = bool(remote.get("disabled"))
-        desired_disabled = classification == "invalid_401"
+        # 401 凭证不再由管理器停用：保持启用但沉到最低 priority，
+        # 让 CPA 自身持续接管 refresh/access-token 恢复。
+        desired_disabled = False if classification == "invalid_401" else current_disabled
         if classification == "reset_at_missing":
             desired_disabled = current_disabled
         elif classification != "invalid_401" and not enable_non401:
@@ -1249,14 +1278,85 @@ def group_plans(plans: List[CredentialPlan]) -> Dict[str, List[CredentialPlan]]:
     return grouped
 
 
+def priority_write_limit_config(config: dict, panel_id: str = "") -> dict:
+    root = config or {}
+    panel_cfg = {}
+    target_panel_id = str(panel_id or "").strip()
+    if target_panel_id:
+        for panel in root.get("panels") or []:
+            if isinstance(panel, dict) and str(panel.get("id") or "").strip() == target_panel_id:
+                panel_cfg = panel
+                break
+
+    def value(key, default):
+        out = panel_cfg.get(key) if isinstance(panel_cfg, dict) else None
+        if out in (None, ""):
+            out = root.get(key, default)
+        return out
+
+    return {
+        "enabled": bool_config(value("priority_write_limit_enabled", DEFAULT_PRIORITY_WRITE_LIMIT_ENABLED), DEFAULT_PRIORITY_WRITE_LIMIT_ENABLED),
+        "per_window": int_config(value("priority_write_limit_per_day", DEFAULT_PRIORITY_WRITE_LIMIT_PER_DAY), DEFAULT_PRIORITY_WRITE_LIMIT_PER_DAY, 0, 100),
+        "window_seconds": int_config(value("priority_write_limit_window_hours", DEFAULT_PRIORITY_WRITE_LIMIT_WINDOW_HOURS), DEFAULT_PRIORITY_WRITE_LIMIT_WINDOW_HOURS, 1, 24 * 30) * 60 * 60,
+    }
+
+
+def priority_write_limit_exempt_item(item) -> bool:
+    group = str(getattr(item, "priority_group", "") or "").strip().lower()
+    classification = str(getattr(item, "classification", "") or "").strip().lower()
+    current = getattr(item, "current_priority", None)
+    desired = getattr(item, "desired_priority", None)
+    try:
+        quota_recovery = current is not None and desired is not None and int(current) <= QUOTA_PRIORITY < int(desired)
+    except Exception:
+        quota_recovery = False
+    return group in {"invalid_401", "quota_exhausted"} or classification in {"invalid_401", "quota_exhausted"} or quota_recovery
+
+
+def priority_rate_limited_keys(config_path: Path, config: dict, items: List[CredentialPlan]) -> set:
+    candidates_by_panel: Dict[str, List[CredentialPlan]] = defaultdict(list)
+    for item in items or []:
+        if not item.needs_priority_update:
+            continue
+        if priority_write_limit_exempt_item(item):
+            continue
+        candidates_by_panel[item.panel_id].append(item)
+    if not candidates_by_panel:
+        return set()
+
+    db = CredentialDB(credential_db_path(config_path))
+    now_ts = int(time.time())
+    limited = set()
+    try:
+        for panel_id, panel_items in candidates_by_panel.items():
+            limit_cfg = priority_write_limit_config(config, panel_id)
+            per_window = int(limit_cfg.get("per_window") or 0)
+            if not bool(limit_cfg.get("enabled")) or per_window <= 0:
+                continue
+            since_ts = now_ts - int(limit_cfg.get("window_seconds") or (24 * 60 * 60))
+            names = [item.name for item in panel_items]
+            counts = db.event_counts_since(panel_id, names, "priority_applied", since_ts=since_ts)
+            for item in panel_items:
+                count = int(counts.get(item.name) or 0)
+                if count <= 0 and int_config(getattr(item, "last_priority_applied_at", 0), 0, 0, 10 ** 10) >= since_ts:
+                    count = 1
+                if count >= per_window:
+                    limited.add((item.panel_id, item.name))
+    finally:
+        db.close()
+    return limited
+
+
 def sync_priority_plan_to_db(config_path: Path, plan: List[CredentialPlan], applied: bool = False) -> None:
     db = CredentialDB(credential_db_path(config_path))
     applied_at = int(time.time()) if applied else None
     try:
         payload = []
+        applied_events = []
         for item in plan:
             current_priority = item.current_priority
-            if applied and item.classification != "invalid_401":
+            priority_applied = bool(getattr(item, "priority_applied_this_run", False))
+            if applied and priority_applied:
                 current_priority = item.desired_priority
             payload.append(
                 {
@@ -1266,12 +1366,28 @@ def sync_priority_plan_to_db(config_path: Path, plan: List[CredentialPlan], appl
                     "priority_current": current_priority,
                     "priority_desired": item.desired_priority,
                     "priority_group": item.priority_group,
-                    "last_priority_applied_at": applied_at if applied and item.classification != "invalid_401" else None,
+                    "last_priority_applied_at": applied_at if applied and priority_applied else None,
                     "discovery_injected_at": item.discovery_injected_at if item.discovery_injected else 0,
                     "discovery_cooldown_days": item.discovery_cooldown_days if item.discovery_injected else 0,
                 }
             )
+            if applied and priority_applied:
+                applied_events.append(
+                    {
+                        "panel_id": item.panel_id,
+                        "name": item.name,
+                        "event_type": "priority_applied",
+                        "event_source": "priority_sync_apply",
+                        "payload": {
+                            "priority_group": item.priority_group,
+                            "priority_desired": item.desired_priority,
+                        },
+                        "created_at": applied_at,
+                    }
+                )
         db.update_priority_records(payload, applied_at=applied_at)
+        if applied_events:
+            db.append_events(applied_events)
     finally:
         db.close()
 
@@ -1291,9 +1407,10 @@ def backup_path_for(stamp: str, panel_id: str, name: str) -> Path:
     return BACKUP_ROOT / stamp / panel_id / safe_name
 
 
-def apply_plan(config: dict, cpamanager_base: str, plan: List[CredentialPlan], only_panel: Optional[str]) -> str:
+def apply_plan(config: dict, cpamanager_base: str, plan: List[CredentialPlan], only_panel: Optional[str], config_path: Optional[Path] = None) -> str:
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
     grouped = group_plans(plan)
+    limited_keys = priority_rate_limited_keys(Path(config_path or CONFIG_PATH), config, plan)
     manifest = {
         "version": MANIFEST_VERSION,
         "created_at": int(time.time()),
@@ -1310,8 +1427,14 @@ def apply_plan(config: dict, cpamanager_base: str, plan: List[CredentialPlan], o
         base_url = str(panel.get("base_url") or "").strip()
         client = PanelManagementClient(panel_id, panel_name, base_url, token)
         panel_entries = []
+        panel_skipped_rate_limited = 0
         for item in grouped.get(panel_id, []):
             if not item.needs_change:
+                continue
+            priority_limited = (item.panel_id, item.name) in limited_keys and item.needs_priority_update
+            if priority_limited and not item.needs_status_update:
+                setattr(item, "priority_apply_skipped_rate_limit", True)
+                panel_skipped_rate_limited += 1
                 continue
             raw_text = client.download_auth_file(item.name)
             backup_path = backup_path_for(stamp, panel_id, item.name)
@@ -1320,12 +1443,17 @@ def apply_plan(config: dict, cpamanager_base: str, plan: List[CredentialPlan], o
             os.chmod(backup_path, 0o600)
             item.current_priority = parse_priority_from_json(raw_text)
             raw_desired = raw_text
-            if item.needs_priority_update:
+            priority_limited = (item.panel_id, item.name) in limited_keys and item.needs_priority_update
+            if item.needs_priority_update and not priority_limited:
                 raw_desired = rewrite_priority_only(raw_text, item.desired_priority)
                 client.upload_auth_file(item.name, raw_desired)
                 verify_text = client.download_auth_file(item.name)
                 if sha256_text(verify_text) != sha256_text(raw_desired):
                     raise SyncError(f"priority 写回校验失败: panel={panel_id} name={item.name}")
+                setattr(item, "priority_applied_this_run", True)
+            elif priority_limited:
+                setattr(item, "priority_apply_skipped_rate_limit", True)
+                panel_skipped_rate_limited += 1
             if item.needs_status_update:
                 client.patch_status(item.name, item.desired_disabled)
             panel_entries.append(
@@ -1349,11 +1477,14 @@ def apply_plan(config: dict, cpamanager_base: str, plan: List[CredentialPlan], o
                     "desired_disabled": item.desired_disabled,
                     "current_priority": item.current_priority,
                     "desired_priority": item.desired_priority,
+                    "priority_applied": bool(getattr(item, "priority_applied_this_run", False)),
+                    "priority_rate_limited": bool(getattr(item, "priority_apply_skipped_rate_limit", False)),
                 }
             )
         manifest["panels"][panel_id] = {
             "panel_name": panel_name,
             "base_url": base_url,
+            "skipped_rate_limited": panel_skipped_rate_limited,
             "entries": panel_entries,
         }
 
@@ -1664,8 +1795,6 @@ def fill_current_priorities(config: dict, plan: List[CredentialPlan], only_panel
             str(panel.get("token") or panel.get("cpa_password") or "").strip(),
         )
         for item in grouped.get(panel_id, []):
-            if item.classification == "invalid_401":
-                continue
             try:
                 raw_text = client.download_auth_file(item.name)
                 item.current_priority = parse_priority_from_json(raw_text)
@@ -1769,7 +1898,7 @@ def main() -> int:
                 }
             )
             if args.yes:
-                stamp = apply_plan(config, args.cpamanager_base, filtered_plan, only_panel)
+                stamp = apply_plan(config, args.cpamanager_base, filtered_plan, only_panel, Path(args.config))
                 sync_priority_plan_to_db(Path(args.config), filtered_plan, applied=True)
                 report["apply"] = {"backup_stamp": stamp, "changed": change_summary.get("changed", 0)}
             report_path = try_write_workflow_report(report)
@@ -1800,7 +1929,7 @@ def main() -> int:
 
     if not args.yes:
         raise SyncError("apply 需要显式传入 --yes")
-    stamp = apply_plan(config, args.cpamanager_base, filtered_plan, only_panel)
+    stamp = apply_plan(config, args.cpamanager_base, filtered_plan, only_panel, Path(args.config))
     sync_priority_plan_to_db(Path(args.config), filtered_plan, applied=True)
     print(f"apply completed: backup_stamp={stamp}")
     return 0

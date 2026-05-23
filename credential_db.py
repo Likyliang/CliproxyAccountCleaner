@@ -45,11 +45,12 @@ class CredentialDB:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.execute("PRAGMA foreign_keys=ON")
         self._ensure_schema()
 
@@ -543,6 +544,41 @@ class CredentialDB:
             return
         with self._lock, self._conn:
             self._append_events_unlocked(prepared)
+
+    def event_counts_since(
+        self,
+        panel_id: str,
+        names: Iterable[str],
+        event_type: str,
+        *,
+        since_ts: int = 0,
+    ) -> Dict[str, int]:
+        target_panel_id = str(panel_id or "").strip()
+        selected = sorted({str(name or "").strip() for name in (names or []) if str(name or "").strip()})
+        event_type = str(event_type or "").strip()
+        since_ts = self._to_int(since_ts, 0)
+        if not target_panel_id or not selected or not event_type:
+            return {}
+        out: Dict[str, int] = {}
+        with self._lock:
+            for offset in range(0, len(selected), 500):
+                chunk = selected[offset:offset + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT name, COUNT(*) AS total
+                    FROM credential_events
+                    WHERE panel_id = ?
+                      AND event_type = ?
+                      AND created_at >= ?
+                      AND name IN ({placeholders})
+                    GROUP BY name
+                    """,
+                    [target_panel_id, event_type, since_ts, *chunk],
+                ).fetchall()
+                for row in rows:
+                    out[str(row["name"])] = int(row["total"] or 0)
+        return out
 
     def mark_remote_missing(
         self,
